@@ -1,0 +1,9 @@
+node_modules/
+dist/
+/_ssr/
+/public/todos/
+.env
+.env.local
+*.log
+.DS_Store
+.dex/
