@@ -15,15 +15,15 @@ import {
   type DataTableColumn,
   DescriptionList,
   DetailPanel,
+  createNavigation,
   IconButtonLink,
-  isSpotlightShortcut,
   openSpotlightSearch,
   NoticeCard,
   Placeholder,
   prompts,
   ScrollArea,
+  Section,
   SegmentedControl,
-  SPOTLIGHT_SHORTCUT_TITLE,
   SpotlightButton,
   StatusBadge,
   TextInput,
@@ -31,20 +31,16 @@ import {
   useLocale,
   Format,
 } from "@k2b/ui";
-import { createLiveWebSocket, type LiveWebSocketStatus } from "@k2b/cloud/browser/live";
+import { live } from "@k2b/cloud/browser/live";
+import { registerContextAwareCommand } from "@k2b/cloud/browser/commands";
+import { WorkspaceNavigationProvider } from "@k2b/cloud/ssr/islands";
 import { PermissionEditor } from "@k2b/cloud/access/ui";
 import type { AccessEntry, Principal } from "@k2b/cloud/contracts";
 import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import type { TodoListResponse, VisibleTodo } from "../contracts";
 import { apiClient } from "../api/client";
-import {
-  TODOS_LIVE_WS_TYPE,
-  type TodoLiveClientMessage,
-  type TodoLiveServerMessage,
-  parseTodoLiveServerMessage,
-} from "../live-events";
+import { TODOS_LIVE_CHANNEL, TODOS_LIVE_URL, TodoLiveEventSchema } from "../live-events";
 import { parseTodoHref, todoHrefWith, type TodoView } from "../view-state";
-import { applyTodoLiveMessage } from "./live";
 import { messages, type Messages } from "../i18n";
 
 type Props = {
@@ -66,7 +62,7 @@ type WorkspaceSnapshot = {
   detailError: string | null;
 };
 
-const errorMessage = async (response: Response, fallback: string): Promise<string> => {
+const errorMessage = async (response: { json: () => Promise<unknown> }, fallback: string): Promise<string> => {
   const body = (await response.json().catch(() => null)) as { message?: string } | null;
   return body?.message ?? fallback;
 };
@@ -193,8 +189,6 @@ export default function TodosWorkspace(props: Props) {
   const [source, setSource] = createSignal(props.requestHref);
   const state = createMemo(() => parseTodoHref(source()));
   const selectedId = () => state().selectedId;
-  const [liveStatus, setLiveStatus] = createSignal<LiveWebSocketStatus>("connecting");
-  const [liveError, setLiveError] = createSignal<string | null>(null);
   const initialSnapshot: WorkspaceSnapshot = {
       source: props.requestHref,
       items: props.items,
@@ -207,24 +201,18 @@ export default function TodosWorkspace(props: Props) {
     source: requestedSource,
     initial: { source: props.requestHref, data: initialSnapshot },
     load: (target, { abortSignal }) => loadWorkspace(target, abortSignal, t()),
-    subscribe: ({ invalidate }) => {
-      const live = createLiveWebSocket<TodoLiveServerMessage>({
-        url: "/api/todos/ws",
-        initialCursor: props.initialLiveCursor,
-        activity: "visible",
-        subscribe: (cursor) =>
-          ({ type: TODOS_LIVE_WS_TYPE.subscribe, payload: { fromCursor: cursor } }) satisfies TodoLiveClientMessage,
-        parse: parseTodoLiveServerMessage,
-        onMessage: (message, controls) => {
-          void applyTodoLiveMessage(message, controls, () => invalidate({ type: "live" })).catch(() => undefined);
-        },
-        onStatus: setLiveStatus,
-        onFatal: () => setLiveError(t().liveFailed),
-      });
-      live.connect();
-      return () => live.dispose();
-    },
   });
+  // Every todo the viewer can read; each event or resync reloads the authorized snapshot,
+  // and the cursor moves only after that read resolved.
+  const updates = live.create({
+    url: TODOS_LIVE_URL,
+    channel: TODOS_LIVE_CHANNEL,
+    scope: () => ({}),
+    cursor: props.initialLiveCursor,
+    parse: (data) => TodoLiveEventSchema.parse(data),
+    refresh: [{ invalidate: () => workspace.invalidate({ type: "live" }) }],
+  });
+  const liveStopped = () => updates.status() === "failed" || updates.status() === "revoked";
   let navigationSequence = 0;
 
   const loadAndApply = async (target: string): Promise<boolean> => {
@@ -321,18 +309,21 @@ export default function TodosWorkspace(props: Props) {
   };
 
   onMount(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (!isSpotlightShortcut(event)) return;
-      event.preventDefault();
-      void openSearch();
-    };
-    window.addEventListener("keydown", onKeyDown);
+    const stopSearchCommand = registerContextAwareCommand({
+      id: "todos.search",
+      title: t().search,
+      description: t().searchCommandDescription,
+      icon: "ti ti-search",
+      shortcut: "mod+shift+k",
+      keywords: ["todos", "tasks", "search"],
+      action: openSearch,
+    });
     const stopPopState = listenPopState(({ url }) => {
       const href = `${url.pathname}${url.search}`;
       void loadAndApply(href).catch(() => documentNavigate(href, { replace: true }));
     });
     onCleanup(() => {
-      window.removeEventListener("keydown", onKeyDown);
+      stopSearchCommand();
       stopPopState();
     });
   });
@@ -438,6 +429,27 @@ export default function TodosWorkspace(props: Props) {
     </AppWorkspace.SidebarSection>
   );
 
+  const statusHref = (status: "open" | "completed" | "all") => todoHrefWith(source(), { status, selectedId: null });
+  const navigation = createNavigation({
+    items: () => [
+      {
+        id: "views",
+        label: t().views,
+        section: true,
+        children: [
+          { id: "open", label: t().open, icon: "ti ti-circle", active: state().status === "open", href: statusHref("open"), navigation: "enhanced", scroll: "preserve" },
+          { id: "completed", label: t().completed, icon: "ti ti-circle-check", active: state().status === "completed", href: statusHref("completed"), navigation: "enhanced", scroll: "preserve" },
+          { id: "all", label: t().all, icon: "ti ti-list", active: state().status === "all", href: statusHref("all"), navigation: "enhanced", scroll: "preserve" },
+        ],
+      },
+      { id: "new", label: t().newTodo, icon: "ti ti-plus", action: "new", disabled: createTodo.loading() },
+    ],
+    onAction: (action) => {
+      if (action === "new") void create();
+    },
+    onNavigate: handleNavigate,
+  });
+
   const createButton = (className?: string) => (
     <Button size="sm" variant="secondary" class={className} loading={createTodo.loading()} onClick={() => void create()}>
       <i class="ti ti-plus" aria-hidden="true" /> {t().newTodo}
@@ -448,30 +460,22 @@ export default function TodosWorkspace(props: Props) {
   const detailError = () => current()?.detailError ?? null;
   const liveLabel = () => {
     if (workspace.refreshing()) return t().updating;
-    if (liveError()) return t().liveUnavailable;
-    if (liveStatus() === "open") return t().live;
-    if (liveStatus() === "paused") return t().paused;
-    if (liveStatus() === "reconnecting") return t().reconnecting;
+    if (liveStopped()) return t().liveUnavailable;
+    if (updates.status() === "live") return t().live;
+    if (updates.status() === "catching-up") return t().updating;
     return t().connecting;
   };
 
   return (
     <AppWorkspace>
+      <WorkspaceNavigationProvider label={t().todos} navigation={navigation} />
       <AppWorkspace.Sidebar collapsible>
-        <AppWorkspace.SidebarMobileTrigger label={t().todos} />
-        <AppWorkspace.SidebarMobile>
-          <AppWorkspace.SidebarMobileItems>
-            <SpotlightButton variant="sidebar-mobile" label={t().search} onClick={openSearch} />
-            {createButton("w-full")}
-          </AppWorkspace.SidebarMobileItems>
-          <AppWorkspace.SidebarMobileBody scrollPreserveKey="todos-mobile">{navItems()}</AppWorkspace.SidebarMobileBody>
-        </AppWorkspace.SidebarMobile>
         <AppWorkspace.SidebarDesktop>
           <div class="flex flex-col gap-2 px-2 pt-2" data-sidebar-mode="expanded">
             <SpotlightButton
               variant="sidebar"
               label={t().search}
-              title={`${t().search} (${SPOTLIGHT_SHORTCUT_TITLE})`}
+              shortcut="mod+shift+k"
               onClick={openSearch}
             />
             {createButton("w-full justify-start")}
@@ -510,14 +514,15 @@ export default function TodosWorkspace(props: Props) {
               />
             </header>
 
-            <Show when={liveError()}>
-              {(message) => (
-                <div class="mx-3 mb-3 sm:mx-4">
-                  <NoticeCard tone="danger" title={t().liveFailed} detail={message()}>
-                    <Button size="xs" variant="secondary" onClick={() => documentNavigate(source())}>{t().reload}</Button>
-                  </NoticeCard>
-                </div>
-              )}
+            <Show when={liveStopped()}>
+              <div class="mx-3 mb-3 sm:mx-4">
+                <NoticeCard tone="danger" title={t().liveFailed} detail={t().liveStoppedDetail}>
+                  <Show when={updates.status() === "failed"}>
+                    <Button size="xs" variant="secondary" onClick={() => updates.retry()}>{t().retry}</Button>
+                  </Show>
+                  <Button size="xs" variant="secondary" onClick={() => documentNavigate(source())}>{t().reload}</Button>
+                </NoticeCard>
+              </div>
             </Show>
 
             <Show when={workspace.error()}>
@@ -586,7 +591,7 @@ export default function TodosWorkspace(props: Props) {
                   </DetailPanel.Summary>
 
                   <DetailPanel.Group label={t().todo}>
-                    <DetailPanel.Section title={t().status} icon="ti ti-circle-check" tone="accent">
+                    <Section size="sm" title={t().status} icon="ti ti-circle-check">
                       <div class="flex items-center justify-between gap-4">
                         <div>
                           <p class="text-sm font-medium text-primary">{todo.completed ? t().completed : t().ready}</p>
@@ -596,11 +601,11 @@ export default function TodosWorkspace(props: Props) {
                         </div>
                         <TodoCompletionToggle todo={todo} afterSaved={reconcileAfterWrite} />
                       </div>
-                    </DetailPanel.Section>
+                    </Section>
                   </DetailPanel.Group>
 
                   <DetailPanel.Group label={t().collaboration}>
-                    <DetailPanel.Section title={t().access} icon="ti ti-users" tone="neutral">
+                    <Section size="sm" title={t().access} icon="ti ti-users">
                       <PermissionEditor
                         initialEntries={current()?.selectedAccess ?? []}
                         canEdit={todo.permission === "admin"}
@@ -635,11 +640,11 @@ export default function TodosWorkspace(props: Props) {
                           void reconcileAfterWrite().catch(() => undefined);
                         }}
                       />
-                    </DetailPanel.Section>
+                    </Section>
                   </DetailPanel.Group>
 
                   <DetailPanel.Group label={t().history}>
-                    <DetailPanel.Section title={t().timeline} icon="ti ti-history" tone="neutral" collapsible defaultOpen>
+                    <Section size="sm" title={t().timeline} icon="ti ti-history" collapsible defaultOpen>
                       <DescriptionList
                         layout="rows"
                         size="sm"
@@ -648,7 +653,7 @@ export default function TodosWorkspace(props: Props) {
                           { term: t().updated, description: <Format.DateTime value={todo.updatedAt} timeZone={props.timeZone} /> },
                         ]}
                       />
-                    </DetailPanel.Section>
+                    </Section>
                   </DetailPanel.Group>
                 </DetailPanel.Body>
               </DetailPanel>

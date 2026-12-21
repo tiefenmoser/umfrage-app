@@ -1,4 +1,5 @@
 import { Hono, type Context } from "hono";
+import { createMiddleware } from "hono/factory";
 import type { Result } from "@k2b/stdlib";
 import { z } from "zod";
 import {
@@ -15,6 +16,7 @@ import {
   respond as respondResult,
   respondMessage as respondResultMessage,
   getLocale,
+  rateLimit,
   v,
   type AuthContext,
 } from "@k2b/cloud/server";
@@ -32,12 +34,20 @@ import {
   UpdateTodoSchema,
   VisibleTodoSchema,
 } from "../contracts";
-import { todoAccessService, todosService } from "../service";
+import { createTodoContext, todoAccessService, todosService, type TodoContext } from "../service";
 import { localizeResult, messages } from "../i18n";
 
-const respond = <T>(c: Context<AuthContext>, result: Result<T> | Promise<Result<T>>, status?: 201) =>
+/** The app's own request variable: one permission context per request, created after authentication. */
+type TodosEnv = { Variables: AuthContext["Variables"] & { todo: TodoContext } };
+
+const todoContext = createMiddleware<TodosEnv>(async (c, next) => {
+  c.set("todo", createTodoContext(auth.getAuthority(c), c.req.raw.signal));
+  await next();
+});
+
+const respond = <T>(c: Context<TodosEnv>, result: Result<T> | Promise<Result<T>>, status?: 201) =>
   respondResult(c, Promise.resolve(result).then((value) => localizeResult(value, getLocale(c))), status);
-const respondMessage = (c: Context<AuthContext>, result: Result<void> | Promise<Result<void>>, message: string) =>
+const respondMessage = (c: Context<TodosEnv>, result: Result<void> | Promise<Result<void>>, message: string) =>
   respondResultMessage(c, Promise.resolve(result).then((value) => localizeResult(value, getLocale(c))), message);
 
 const WidgetResponseSchema = z
@@ -76,8 +86,10 @@ const mutationErrors = {
   500: jsonResponse(ErrorResponseSchema, "Operation failed"),
 };
 
-const api = new Hono<AuthContext>()
+const api = new Hono<TodosEnv>()
   .use("*", auth.requireRole("authenticated"))
+  .use("*", rateLimit())
+  .use("*", todoContext)
   .get(
     "/widget/open",
     middleware.openapi({
@@ -91,12 +103,7 @@ const api = new Hono<AuthContext>()
     }),
     async (c) => {
       const { t } = messages.resolve([getLocale(c)]);
-      const result = await todosService.list({
-        actor: c.get("actor"),
-        accessSubject: c.get("accessSubject"),
-        status: "open",
-        limit: 5,
-      });
+      const result = await todosService.list({ ctx: c.get("todo"), status: "open", limit: 5 });
       if (!result.ok) return respond(c, result);
       const body: WidgetResponse = {
         title: t.openTodos,
@@ -138,11 +145,7 @@ const api = new Hono<AuthContext>()
     async (c) =>
       respond(
         c,
-        todosService.list({
-          ...c.req.valid("query"),
-          actor: c.get("actor"),
-          accessSubject: c.get("accessSubject"),
-        }),
+        todosService.list({ ...c.req.valid("query"), ctx: c.get("todo") }),
       ),
   )
   .post(
@@ -180,11 +183,7 @@ const api = new Hono<AuthContext>()
     async (c) =>
       respond(
         c,
-        todosService.read({
-          id: c.req.valid("param").id,
-          actor: c.get("actor"),
-          accessSubject: c.get("accessSubject"),
-        }),
+        todosService.read({ id: c.req.valid("param").id, ctx: c.get("todo") }),
       ),
   )
   .patch(
@@ -199,8 +198,7 @@ const api = new Hono<AuthContext>()
     async (c) => respond(c, todosService.rename({
       id: c.req.valid("param").id,
       ...c.req.valid("json"),
-      actor: c.get("actor"),
-      accessSubject: c.get("accessSubject"),
+      ctx: c.get("todo"),
     })),
   )
   .patch(
@@ -219,8 +217,7 @@ const api = new Hono<AuthContext>()
           locale: getLocale(c),
           id: c.req.valid("param").id,
           ...c.req.valid("json"),
-          actor: c.get("actor"),
-          accessSubject: c.get("accessSubject"),
+          ctx: c.get("todo"),
         }),
       ),
   )
@@ -235,11 +232,7 @@ const api = new Hono<AuthContext>()
     async (c) =>
       respond(
         c,
-        todoAccessService.list({
-          todoId: c.req.valid("param").id,
-          actor: c.get("actor"),
-          accessSubject: c.get("accessSubject"),
-        }),
+        todoAccessService.list({ todoId: c.req.valid("param").id, ctx: c.get("todo") }),
       ),
   )
   .post(
@@ -257,9 +250,9 @@ const api = new Hono<AuthContext>()
         todoAccessService.grant({
           todoId: c.req.valid("param").id,
           ...c.req.valid("json"),
-          actor: c.get("actor"),
-          accessSubject: c.get("accessSubject"),
+          ctx: c.get("todo"),
           requestId: c.req.header("x-request-id"),
+          locale: getLocale(c),
         }),
         201,
       ),
@@ -280,9 +273,9 @@ const api = new Hono<AuthContext>()
           todoId: c.req.valid("param").id,
           accessId: c.req.valid("param").accessId,
           permission: c.req.valid("json").permission,
-          actor: c.get("actor"),
-          accessSubject: c.get("accessSubject"),
+          ctx: c.get("todo"),
           requestId: c.req.header("x-request-id"),
+          locale: getLocale(c),
         }),
         messages.resolve([getLocale(c)]).t.accessUpdated,
       ),
@@ -301,9 +294,9 @@ const api = new Hono<AuthContext>()
         todoAccessService.revoke({
           todoId: c.req.valid("param").id,
           accessId: c.req.valid("param").accessId,
-          actor: c.get("actor"),
-          accessSubject: c.get("accessSubject"),
+          ctx: c.get("todo"),
           requestId: c.req.header("x-request-id"),
+          locale: getLocale(c),
         }),
         messages.resolve([getLocale(c)]).t.accessRevoked,
       ),

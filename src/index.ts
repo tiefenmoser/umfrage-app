@@ -5,15 +5,15 @@ import apiRoutes from "./api";
 import { todosCapabilities } from "./capabilities";
 import { app } from "./config";
 import pageRoutes from "./frontend";
-import { todosHelp } from "./help";
 import { migrate } from "./migrate";
-import wsRoutes from "./ws";
+import { todosLive, todosLiveChannels } from "./service";
 
 const router = new Hono<AuthContext>()
   .use("*", middleware.logger())
   .use("*", middleware.runtime())
   .use("*", middleware.settings())
-  .route("/api/todos/ws", wsRoutes)
+  // The platform live socket: one per application, with the channels the service authorizes.
+  .route("/api/todos/live", todosLive.routes(todosLiveChannels))
   .route("/api/todos", apiRoutes)
   .route("/app/todos", pageRoutes);
 
@@ -22,7 +22,6 @@ const result = await app.start({
   fetch: router.fetch,
   openapi: apiRoutes,
   capabilities: todosCapabilities,
-  help: todosHelp,
   lifecycle: { setup: migrate },
 });
 

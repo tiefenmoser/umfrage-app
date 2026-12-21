@@ -3,9 +3,13 @@ import { dirname } from "node:path";
 import { createComponent } from "solid-js";
 import { renderToString } from "solid-js/web";
 import { LocaleProvider } from "@k2b/ui";
-import Workspace from "../src/frontend/TodosWorkspace.island";
 import type { VisibleTodo } from "../src/contracts";
 import { dates } from "@k2b/stdlib";
+import { plugin } from "../src/config";
+
+// .tsx modules need the Solid transform; static imports would load before it is registered.
+Bun.plugin(plugin());
+const { default: Workspace } = await import("../src/frontend/TodosWorkspace.island");
 
 const cloudDirectory = dirname(Bun.resolveSync("@k2b/cloud", import.meta.dir));
 for (const name of ["solid-js", "@k2b/ui", "@k2b/ssr"]) {

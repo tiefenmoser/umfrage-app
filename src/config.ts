@@ -1,4 +1,4 @@
-import { defineApp } from "@k2b/cloud";
+import { appAccess, defineApp } from "@k2b/cloud";
 import { TODO_NOTIFICATIONS } from "./notifications";
 
 export const app = defineApp({
@@ -17,6 +17,8 @@ export const app = defineApp({
   basePath: "/app/todos",
   baseUrl: process.env.TODOS_BASE_URL ?? "http://app-todos:3000",
   routes: ["/api/todos", "/app/todos", "/public/todos"],
+  // Every signed-in identity may open the app; each todo still checks its own grants.
+  access: appAccess.signedIn(),
   nav: {
     href: "/app/todos",
     match: "/app/todos",

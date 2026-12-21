@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { CreateTodoSchema, TodoListQuerySchema, TodoViewSchema, UpdateTodoSchema } from "../src/contracts";
-import { TODOS_LIVE_WS_TYPE, parseTodoLiveServerMessage } from "../src/live-events";
+import { TodoLiveEventSchema } from "../src/live-events";
 import { TODO_NOTIFICATIONS } from "../src/notifications";
 
 describe("Todo contracts", () => {
@@ -38,23 +38,13 @@ describe("Todo contracts", () => {
   test("keeps view state reloadable and validates live messages", () => {
     expect(TodoViewSchema.parse(undefined)).toBe("cards");
     expect(TodoViewSchema.parse("table")).toBe("table");
-    expect(
-      parseTodoLiveServerMessage(
-        JSON.stringify({
-          type: TODOS_LIVE_WS_TYPE.changed,
-          payload: {
-            cursor: "12-0",
-            event: { type: "todos.changed", at: "2026-08-21T15:30:00.000Z" },
-          },
-        }),
-      ),
-    ).toEqual({
-      type: TODOS_LIVE_WS_TYPE.changed,
-      payload: {
-        cursor: "12-0",
-        event: { type: "todos.changed", at: "2026-08-21T15:30:00.000Z" },
-      },
-    });
-    expect(parseTodoLiveServerMessage('{"type":"todos.live.changed"}')).toBeNull();
+    const id = "4f752f48-332f-4c72-89de-e843e0459afb";
+    expect(TodoLiveEventSchema.parse({ type: "todo.changed", todoId: id })).toEqual({ type: "todo.changed", todoId: id });
+    for (const event of [
+      { type: "todo.changed" },
+      { type: "todo.changed", todoId: "not-a-uuid" },
+      { type: "todo.changed", todoId: id, title: "Leaked title" },
+      { type: "todos.changed", at: "2026-08-21T15:30:00.000Z" },
+    ]) expect(TodoLiveEventSchema.safeParse(event).success).toBeFalse();
   });
 });

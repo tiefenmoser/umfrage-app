@@ -1,4 +1,4 @@
-import { sql } from "bun";
+import { sql } from "@k2b/cloud";
 import { buildAccessPrincipalCondition, type AccessSubject, type PermissionLevel } from "@k2b/cloud/server";
 import { escapeLikePattern } from "@k2b/cloud/services";
 import type { Todo, TodoListQuery, TodoListResponse, VisibleTodo } from "../contracts";
@@ -50,8 +50,10 @@ export const todoRepository = {
     return mapTodo(row);
   },
 
+  /** Authorized rows only: the access predicate, binding, filters and limit stay in SQL. */
   list: async (
-    input: TodoListQuery & { accessSubject: AccessSubject; boundTodoId?: string | null },
+    input: TodoListQuery & { accessSubject: AccessSubject; boundTodoId: string | null },
+    db: SqlClient = sql,
   ): Promise<TodoListResponse> => {
     const pattern = input.query ? `%${escapeLikePattern(input.query.toLowerCase())}%` : null;
     const statusCondition =
@@ -60,7 +62,7 @@ export const todoRepository = {
         : input.status === "completed"
           ? sql`t.completed_at IS NOT NULL`
           : sql`TRUE`;
-    const rows = await sql<(DbTodo & { permission_rank: number })[]>`
+    const rows = await db<(DbTodo & { permission_rank: number })[]>`
       SELECT
         t.id,
         t.title,
@@ -80,7 +82,7 @@ export const todoRepository = {
       JOIN auth.access a ON a.id = ta.access_id
       WHERE ${principalCondition(input.accessSubject)}
         AND a.permission <> 'none'::auth.permission_level
-        AND (${input.boundTodoId ?? null}::uuid IS NULL OR t.id = ${input.boundTodoId ?? null}::uuid)
+        AND (${input.boundTodoId}::uuid IS NULL OR t.id = ${input.boundTodoId}::uuid)
         AND ${statusCondition}
         AND (${pattern}::text IS NULL OR LOWER(t.title) LIKE ${pattern} ESCAPE '\\')
       GROUP BY t.id
@@ -93,12 +95,39 @@ export const todoRepository = {
     };
   },
 
-  get: async (id: string, db: SqlClient = sql, lock = false): Promise<Todo | null> => {
+  /** IDs of the todos a subject can read, newest first, for a live collection's keys. */
+  listReadableIds: async (
+    input: { accessSubject: AccessSubject; boundTodoId: string | null; limit: number },
+    db: SqlClient = sql,
+  ): Promise<string[]> => {
+    const rows = await db<{ id: string }[]>`
+      SELECT t.id
+      FROM todos.todos t
+      WHERE EXISTS (
+          SELECT 1 FROM todos.todo_access ta
+          JOIN auth.access a ON a.id = ta.access_id
+          WHERE ta.todo_id = t.id
+            AND ${principalCondition(input.accessSubject)}
+            AND a.permission <> 'none'::auth.permission_level
+        )
+        AND (${input.boundTodoId}::uuid IS NULL OR t.id = ${input.boundTodoId}::uuid)
+      ORDER BY t.updated_at DESC, t.id
+      LIMIT ${input.limit}
+    `;
+    return rows.map((row) => row.id);
+  },
+
+  /** Locks the row for the rest of the transaction; false when it does not exist. */
+  lock: async (id: string, db: SqlClient): Promise<boolean> => {
+    const [row] = await db<{ id: string }[]>`SELECT id FROM todos.todos WHERE id = ${id}::uuid FOR UPDATE`;
+    return Boolean(row);
+  },
+
+  get: async (id: string, db: SqlClient = sql): Promise<Todo | null> => {
     const [row] = await db<DbTodo[]>`
       SELECT id, title, completed_at, created_by, created_at, updated_at
       FROM todos.todos
       WHERE id = ${id}::uuid
-      ${lock ? sql`FOR UPDATE` : sql``}
     `;
     return row ? mapTodo(row) : null;
   },

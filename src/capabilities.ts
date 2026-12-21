@@ -7,30 +7,68 @@ import {
   type UniversalSearchInput,
   UniversalSearchInputSchema,
 } from "@k2b/cloud/contracts";
+import { actionReview } from "@k2b/cloud/capabilities/server";
 import { z } from "zod";
 import { TodoIdSchema, TodoSchema, type Todo, type VisibleTodo } from "./contracts";
-import { todosService } from "./service";
+import { capabilityTodoContext, todosService } from "./service";
 import { localizeError, messages } from "./i18n";
 
 const TodoReadInputSchema = z
   .object({ id: TodoIdSchema.describe("Todo ID returned by todo.search or a todos.todo ref.") })
   .strict();
-const TodoSetCompletedInputSchema = TodoReadInputSchema.extend({
-  completed: z.boolean().describe("True to complete the todo; false to reopen it."),
-  expectedUpdatedAt: z.string().datetime().describe("updatedAt returned by todo.read before review."),
-}).strict();
+/** The todo itself is the Action's target, beside the input. */
+const TodoSetCompletedInputSchema = z
+  .object({
+    completed: z.boolean().describe("True to complete the todo; false to reopen it."),
+    expectedUpdatedAt: z.string().datetime().describe("updatedAt returned by todo.read before review."),
+  })
+  .strict();
 const href = (id: string) => `/app/todos/${encodeURIComponent(id)}`;
 export const toTodoData = ({ permission: _permission, ...todo }: VisibleTodo): Todo => todo;
 
+/** Review sentences per presentation locale; `{todo}` is the todo's title. */
+export const completionForms = {
+  en: {
+    complete: {
+      locale: "en",
+      sentence: { action: "Complete {todo}", running: "Completing {todo}", done: "Completed {todo}", confirm: "Complete", decline: "Keep open" },
+    },
+    reopen: {
+      locale: "en",
+      sentence: { action: "Reopen {todo}", running: "Reopening {todo}", done: "Reopened {todo}", confirm: "Reopen", decline: "Keep completed" },
+    },
+  },
+  de: {
+    complete: {
+      locale: "de",
+      sentence: { action: "{todo} erledigen", running: "{todo} wird erledigt", done: "{todo} erledigt", confirm: "Erledigen", decline: "Offen lassen" },
+    },
+    reopen: {
+      locale: "de",
+      sentence: {
+        action: "{todo} wieder öffnen",
+        running: "{todo} wird wieder geöffnet",
+        done: "{todo} wieder geöffnet",
+        confirm: "Wieder öffnen",
+        decline: "Erledigt lassen",
+      },
+    },
+  },
+} as const;
+
+export const completionFormsFor = (locale: string, completed: boolean) => {
+  const catalog = locale.toLowerCase().split("-")[0] === "de" ? completionForms.de : completionForms.en;
+  return completed ? catalog.complete : catalog.reopen;
+};
+
+const targetId = (context: CapabilityExecutionContext): string | null =>
+  context.target?.type === "todos.todo" ? context.target.id : null;
+
 const runSearch = async (input: UniversalSearchInput, context: CapabilityExecutionContext) => {
+  const ctx = capabilityTodoContext(context);
+  if (!ctx.ok) return fail(localizeError(ctx.error, context.locale));
   const { t } = messages.resolve([context.locale]);
-  const result = await todosService.list({
-    actor: context.actor,
-    accessSubject: context.accessSubject,
-    status: "all",
-    query: input.query,
-    limit: input.limit,
-  });
+  const result = await todosService.list({ ctx: ctx.data, status: "all", query: input.query, limit: input.limit });
   if (!result.ok) return fail(localizeError(result.error, context.locale));
   const data: CloudResourceView[] = result.data.items.map((todo) => ({
     ref: { type: "todos.todo", id: todo.id },
@@ -48,7 +86,9 @@ const runSearch = async (input: UniversalSearchInput, context: CapabilityExecuti
 };
 
 const runRead = async (input: z.infer<typeof TodoReadInputSchema>, context: CapabilityExecutionContext) => {
-  const result = await todosService.read({ id: input.id, actor: context.actor, accessSubject: context.accessSubject });
+  const ctx = capabilityTodoContext(context);
+  if (!ctx.ok) return fail(localizeError(ctx.error, context.locale));
+  const result = await todosService.read({ id: input.id, ctx: ctx.data });
   if (!result.ok) return fail(localizeError(result.error, context.locale));
   return ok({
     data: toTodoData(result.data),
@@ -57,15 +97,38 @@ const runRead = async (input: z.infer<typeof TodoReadInputSchema>, context: Capa
   });
 };
 
-const runSetCompleted = async (input: z.infer<typeof TodoSetCompletedInputSchema>, context: CapabilityExecutionContext) => {
+const reviewSetCompleted = async (input: z.infer<typeof TodoSetCompletedInputSchema>, context: CapabilityExecutionContext) => {
+  const ctx = capabilityTodoContext(context);
+  if (!ctx.ok) return fail(localizeError(ctx.error, context.locale));
+  const id = targetId(context);
   const { t } = messages.resolve([context.locale]);
+  if (!id) return fail({ code: "BAD_INPUT", message: t.badInput, status: 400 });
+  const result = await todosService.read({ id, ctx: ctx.data });
+  if (!result.ok) return fail(localizeError(result.error, context.locale));
+  if (result.data.updatedAt !== input.expectedUpdatedAt) {
+    return fail({ code: "CONFLICT", message: t.conflict, status: 409 });
+  }
+  return ok(
+    actionReview(
+      completionFormsFor(context.locale, input.completed),
+      { todo: { kind: "object", title: result.data.title, ref: { type: "todos.todo", id: result.data.id }, icon: "ti ti-checklist" } },
+      { scope: `todo:${result.data.id}`, links: [{ rel: "open", href: href(result.data.id) }] },
+    ),
+  );
+};
+
+const runSetCompleted = async (input: z.infer<typeof TodoSetCompletedInputSchema>, context: CapabilityExecutionContext) => {
+  const ctx = capabilityTodoContext(context);
+  if (!ctx.ok) return fail(localizeError(ctx.error, context.locale));
+  const id = targetId(context);
+  const { t } = messages.resolve([context.locale]);
+  if (!id) return fail({ code: "BAD_INPUT", message: t.badInput, status: 400 });
   const result = await todosService.setCompleted({
-    id: input.id,
+    id,
     completed: input.completed,
     expectedUpdatedAt: input.expectedUpdatedAt,
     locale: context.locale,
-    actor: context.actor,
-    accessSubject: context.accessSubject,
+    ctx: ctx.data,
   });
   if (!result.ok) return fail(localizeError(result.error, context.locale));
   return ok({
@@ -77,7 +140,7 @@ const runSetCompleted = async (input: z.infer<typeof TodoSetCompletedInputSchema
 };
 
 export const todosCapabilities = defineCapabilities({
-  protocolVersion: 1,
+  protocolVersion: 2,
   presentation: {
     baseLocale: "en",
     translations: { de: {
@@ -93,7 +156,6 @@ export const todosCapabilities = defineCapabilities({
       actions: { "todo.set-completed": {
         title: "Erledigungsstatus ändern", description: "Erledigt eine zugängliche Aufgabe oder öffnet sie wieder.",
         input: {
-          id: "Aufgaben-ID aus todo.search oder einer todos.todo-Referenz.",
           completed: "True zum Erledigen, false zum erneuten Öffnen der Aufgabe.",
           expectedUpdatedAt: "updatedAt aus todo.read vor der Prüfung.",
         },
@@ -131,31 +193,18 @@ export const todosCapabilities = defineCapabilities({
   },
   actions: {
     "todo.set-completed": {
+      target: "todo",
       title: "Set todo completion",
       description: "Complete or reopen an accessible todo.",
       input: TodoSetCompletedInputSchema,
       data: TodoSchema,
-      destructive: true,
+      // Completing and reopening are reversible status changes, not destructive.
+      destructive: false,
       openWorld: false,
       idempotency: "none",
-      approval: "rememberable",
-      review: async (input, context) => {
-        const { t } = messages.resolve([context.locale]);
-        const result = await todosService.read({ id: input.id, actor: context.actor, accessSubject: context.accessSubject });
-        if (!result.ok) return fail(localizeError(result.error, context.locale));
-        if (result.data.updatedAt !== input.expectedUpdatedAt) {
-          return fail({ code: "CONFLICT", message: t.conflict, status: 409 });
-        }
-        return ok({
-          message: input.completed ? t.completeNamed({ title: result.data.title }) : t.reopenNamed({ title: result.data.title }),
-          approvalScope: `todo:${result.data.id}`,
-          details: [
-            { label: t.currentStatus, value: result.data.completed ? t.completed : t.open },
-            { label: t.newStatus, value: input.completed ? t.completed : t.open },
-          ],
-          links: [{ rel: "open" as const, href: href(result.data.id) }],
-        });
-      },
+      // Everyone who shares the todo sees the new status.
+      policy: { silent: "shared" },
+      review: reviewSetCompleted,
       run: runSetCompleted,
     },
   },

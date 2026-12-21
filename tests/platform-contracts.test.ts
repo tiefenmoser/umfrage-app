@@ -4,7 +4,6 @@ import { generateSpecs } from "hono-openapi";
 import api from "../src/api";
 import { toTodoData, todosCapabilities } from "../src/capabilities";
 import { TodoSchema, type VisibleTodo } from "../src/contracts";
-import { todosHelp } from "../src/help";
 
 const todo: VisibleTodo = {
   id: "4f752f48-332f-4c72-89de-e843e0459afb",
@@ -42,17 +41,10 @@ describe("public platform contracts", () => {
     const manifest = compileCapabilityManifest("todos", todosCapabilities);
     expect(manifest.queries.map((entry) => entry.localId).sort()).toEqual(["todo.read", "todo.search"]);
     expect(manifest.actions.map((entry) => entry.localId)).toEqual(["todo.set-completed"]);
+    expect(manifest.commands).toEqual([]);
     const projected = toTodoData(todo);
     expect(projected).not.toHaveProperty("permission");
     expect(TodoSchema.parse(projected)).toEqual(projected);
-    expect(todosCapabilities.actions["todo.set-completed"].input.safeParse({ id: todo.id, completed: true }).success).toBeFalse();
-  });
-
-  test("renders Help heading metadata as icons rather than visible source", () => {
-    const document = todosHelp.documents[0];
-    expect(document?.html).not.toContain("{icon=");
-    expect(document?.html).toContain('data-help-icon="ti ti-plus"');
-    expect(document?.html).toContain('data-help-icon="ti ti-users"');
-    expect(document?.html).toContain('data-help-icon="ti ti-circle-check"');
+    expect(todosCapabilities.actions!["todo.set-completed"].input.safeParse({ id: todo.id, completed: true }).success).toBeFalse();
   });
 });
