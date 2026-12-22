@@ -15,7 +15,7 @@ export async function setup(directory: string): Promise<boolean> {
 if (import.meta.main) {
   console.log(await setup(process.cwd()) ? "Created .env.local." : "Kept existing .env.local unchanged.");
   console.log("Set DATABASE_URL, REDIS_URL and APP_SECRET for your existing Cloud development stack.");
-  console.log("Check NATS_SERVERS, SYNC_NAMESPACE and the gateway-reachable TODOS_BASE_URL.");
+  console.log("Check NATS_SERVERS, SYNC_NAMESPACE and the gateway-reachable FORMS_BASE_URL.");
   console.log("Then run: bun run dev");
-  console.log("Open http://localhost:3000/app/todos through your Cloud gateway.");
+  console.log("Open http://localhost:3000/app/forms through your Cloud gateway.");
 }

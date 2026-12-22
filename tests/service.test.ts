@@ -1,239 +1,370 @@
-import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
-import type { AccessEntry } from "@k2b/cloud/server";
-import type { Todo } from "../src/contracts";
-import { fakePermissions, serviceActor, TODO_ID, todoContext, USER_ID, userActor } from "./fixtures";
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import type { PermissionContext } from "@k2b/cloud/server";
+import { type Decision, FORM_ID, fakePermissions, formContext, publishedDefinition, storedForm, TOKEN, USER_ID } from "./fixtures";
 
-// The platform binds `sql` at app.start(); before that every access throws. Replace it with a
-// stub that answers the junction reads and runs transactions on itself.
-let accessRows: { access_id: string }[] = [];
-let kindRows: { id: string; kind: string }[] = [];
-const sql: unknown = Object.assign(
-  (strings: TemplateStringsArray) => {
-    const text = strings.join("?");
-    if (text.includes("auth.service_accounts")) return Promise.resolve(kindRows);
-    if (text.includes("SELECT access_id FROM todos.todo_access")) return Promise.resolve(accessRows);
-    return Promise.resolve([]);
-  },
-  { begin: async (run: (tx: unknown) => Promise<unknown>) => run(sql) },
-);
-const entries = new Map<string, AccessEntry>();
-let authorityLocked = true;
-const updateAccess = mock(async () => ({ ok: true as const, data: undefined }));
-const deleteAccess = mock(async () => ({ ok: true as const, data: undefined }));
+// The platform binds `sql` at app.start(); before that every access throws. A stub runs
+// transactions on itself; the repositories below are replaced per test.
+const sql: unknown = Object.assign((_strings: TemplateStringsArray) => Promise.resolve([]), {
+  begin: async (run: (tx: unknown) => Promise<unknown>) => run(sql),
+});
+let current: PermissionContext = fakePermissions("none").permissions;
 const realCloud = await import("@k2b/cloud");
 const realServer = await import("@k2b/cloud/server");
-const realServices = await import("@k2b/cloud/services");
+const deleteAccess = mock(async () => ({ ok: true as const, data: undefined }));
 mock.module("@k2b/cloud", () => ({ ...realCloud, sql }));
 mock.module("@k2b/cloud/server", () => ({
   ...realServer,
   // Only Cloud's real contexts issue proofs; the fake ones hand out `{ id }`.
   authorizedId: (proof: { id: string }) => proof.id,
-  lockAccessMutationAuthority: async () => authorityLocked,
-  getAccess: async ({ id }: { id: string }) => entries.get(id) ?? null,
-  resolveDisplayNames: async (list: AccessEntry[]) => list,
-  updateAccess,
+  // Transactions check with a context of their own: the same decision as the test's.
+  createPermissionContext: () => current,
   deleteAccess,
 }));
-mock.module("@k2b/cloud/services", () => ({
-  ...realServices,
-  audit: { ...realServices.audit, recordResult: async ({ result }: { result: unknown }) => result },
-}));
-const { todoRepository } = await import("../src/data/todos");
-const context = await import("../src/service/context");
-const live = await import("../src/service/live");
-const { todosService } = await import("../src/service/todos");
-const { todoAccessService } = await import("../src/service/access");
 
-const todo: Todo = {
-  id: TODO_ID, title: "Original", completed: false, createdBy: USER_ID,
-  createdAt: "2026-09-08T16:00:00.000Z", updatedAt: "2026-09-08T16:00:00.000Z",
+const { formRepository, versionRepository } = await import("../src/data/forms");
+const { linkRepository } = await import("../src/data/links");
+const { responseRepository } = await import("../src/data/responses");
+const { resultRepository } = await import("../src/data/results");
+const { app } = await import("../src/config");
+const { audit } = await import("@k2b/cloud/services");
+const { formsService, linksService, resultsService, respondingService, formAccessService } = await import("../src/service");
+
+const restore: (() => void)[] = [];
+/** Replaces one method for the test and records each call. */
+const stub = <T extends object, K extends keyof T>(target: T, key: K, implementation: (...args: never[]) => unknown) => {
+  const original = target[key];
+  const fn = mock(implementation);
+  (target as Record<K, unknown>)[key] = fn;
+  restore.push(() => {
+    (target as Record<K, unknown>)[key] = original;
+  });
+  return fn;
 };
-const manager = (id: string, userId: string, permission: AccessEntry["permission"] = "admin"): AccessEntry =>
-  ({ id, principal: { type: "user", userId }, permission, createdAt: "2026-09-08T16:00:00.000Z" }) as AccessEntry;
 
-const restore: Array<() => void> = [];
+const as = (decision: Decision) => {
+  const fake = fakePermissions(decision);
+  current = fake.permissions;
+  return formContext(fake.permissions);
+};
+
+/** Every write a denied caller must never reach. */
+let writes: ReturnType<typeof mock>[] = [];
+let audited: ReturnType<typeof mock>;
+
+beforeEach(() => {
+  stub(formRepository, "lock", async () => true);
+  stub(formRepository, "get", async () => storedForm());
+  stub(versionRepository, "latest", async () => ({ version: 1, definition: publishedDefinition }));
+  stub(versionRepository, "all", async () => [{ version: 1, definition: publishedDefinition, publishedAt: "2026-12-01T08:00:00.000Z" }]);
+  stub(linkRepository, "formIdForHash", async () => FORM_ID);
+  stub(responseRepository, "count", async () => 0);
+  stub(app.settings, "get", async () => 10_000);
+  audited = stub(audit, "recordResult", async (params: { result: unknown }) => params.result);
+  writes = [
+    stub(formRepository, "update", async () => undefined),
+    stub(formRepository, "saveDraft", async () => undefined),
+    stub(formRepository, "setStatus", async () => undefined),
+    stub(formRepository, "remove", async () => true),
+    stub(versionRepository, "insert", async () => 2),
+    stub(linkRepository, "insert", async () => ({ id: "l", formId: FORM_ID, tokenEncrypted: "x", createdAt: "2026-12-01T08:00:00.000Z" })),
+    stub(linkRepository, "revokeActive", async () => undefined),
+    stub(resultRepository, "markStale", async () => undefined),
+    stub(responseRepository, "insert", async () => ({ submittedAt: "2026-12-21T10:00:00.000Z" })),
+    stub(responseRepository, "updateOwnTracked", async () => ({ submittedAt: "2026-12-21T10:00:00.000Z" })),
+  ];
+});
+
 afterEach(() => {
   for (const reset of restore.splice(0).reverse()) reset();
-  entries.clear();
-  accessRows = [];
-  kindRows = [];
-  authorityLocked = true;
-  updateAccess.mockClear();
   deleteAccess.mockClear();
 });
 
-let events: string[] = [];
-beforeEach(() => {
-  events = [];
-  const spies = [
-    spyOn(todoRepository, "lock").mockImplementation(async () => { events.push("lock"); return true; }),
-    spyOn(todoRepository, "get").mockResolvedValue(todo),
-    spyOn(live, "publishTodoChange").mockImplementation(async (_tx, id, options) => { events.push(`publish:${id}${options?.access ? ":access" : ""}`); }),
-    spyOn(live, "wakeTodoLive").mockImplementation(() => { events.push("wake"); }),
-  ];
-  restore.push(...spies.map((spy) => () => spy.mockRestore()));
-});
-
-/** The transaction checks with its own context; route it to a fake with this decision. */
-const transactionDecision = (decision: "read" | "write" | "admin" | "none") => {
-  const fake = fakePermissions(decision);
-  const spy = spyOn(context, "transactionPermissions").mockImplementation(() => fake.permissions);
-  restore.push(() => spy.mockRestore());
-  return fake;
+const expectNoWrites = () => {
+  for (const write of writes) expect(write).not.toHaveBeenCalled();
+  expect(deleteAccess).not.toHaveBeenCalled();
 };
 
-describe("todo writes", () => {
-  const input = () => ({
-    id: TODO_ID, title: "Revised", expectedUpdatedAt: todo.updatedAt,
-    ctx: todoContext(userActor(), fakePermissions("none").permissions),
-  });
+const ONE_DAY = 86_400_000;
+const future = () => new Date(Date.now() + ONE_DAY).toISOString();
+const expected = storedForm().updatedAt;
 
-  test("lock, require write in the transaction, write, publish in it and wake after the commit", async () => {
-    const fake = transactionDecision("write");
-    const rename = spyOn(todoRepository, "rename").mockImplementation(async () => {
-      events.push("rename");
-      return { ...todo, title: "Revised" };
+describe("collaborator entries refuse a caller without the needed grant", () => {
+  const entries: [string, Decision, (ctx: ReturnType<typeof as>) => Promise<{ ok: boolean; error?: { code: string } }>][] = [
+    ["read a form", "none", (ctx) => formsService.read({ id: FORM_ID, ctx })],
+    ["change settings", "read", (ctx) => formsService.update({ id: FORM_ID, title: "New", expectedUpdatedAt: expected, ctx })],
+    [
+      "save the draft",
+      "read",
+      (ctx) => formsService.saveDraft({ id: FORM_ID, definition: publishedDefinition as never, expectedUpdatedAt: expected, ctx }),
+    ],
+    ["publish", "read", (ctx) => formsService.publish({ id: FORM_ID, expectedUpdatedAt: expected, ctx, userId: USER_ID })],
+    ["close", "read", (ctx) => formsService.close({ id: FORM_ID, expectedUpdatedAt: expected, ctx })],
+    ["reopen", "read", (ctx) => formsService.reopen({ id: FORM_ID, dueAt: future(), expectedUpdatedAt: expected, ctx })],
+    ["delete", "write", (ctx) => formsService.remove({ id: FORM_ID, ctx })],
+    ["show the share link", "read", (ctx) => linksService.get({ id: FORM_ID, ctx })],
+    ["renew the share link", "write", (ctx) => linksService.rotate({ id: FORM_ID, ctx })],
+    ["read results", "none", (ctx) => resultsService.results({ id: FORM_ID, ctx })],
+    ["list responses", "read", (ctx) => resultsService.responses({ id: FORM_ID, limit: 50, respondents: false, ctx })],
+    ["list responses with names", "write", (ctx) => resultsService.responses({ id: FORM_ID, limit: 50, respondents: true, ctx })],
+    ["export", "read", (ctx) => resultsService.exportForm({ id: FORM_ID, responses: true, respondents: false, ctx })],
+    ["export with names", "write", (ctx) => resultsService.exportForm({ id: FORM_ID, responses: true, respondents: true, ctx })],
+    ["list collaborators", "none", (ctx) => formAccessService.list({ formId: FORM_ID, ctx })],
+  ];
+  for (const [name, decision, run] of entries) {
+    test(`${name} as ${decision}`, async () => {
+      const result = await run(as(decision));
+      expect(result.ok).toBe(false);
+      expect(result.error?.code).toBe("FORBIDDEN");
+      expectNoWrites();
     });
-    restore.push(() => rename.mockRestore());
-    expect((await todosService.rename(input())).ok).toBeTrue();
-    expect(fake.calls).toEqual([{ id: TODO_ID, minimum: "write" }]);
-    expect(events).toEqual(["lock", "rename", `publish:${TODO_ID}`, "wake"]);
+  }
+});
+
+describe("form lifecycle rules", () => {
+  test("publishing needs a due date in the future", async () => {
+    stub(formRepository, "get", async () => storedForm({ status: "draft", publishedVersion: null, dueAt: null, draft: publishedDefinition }));
+    const missing = await formsService.publish({ id: FORM_ID, expectedUpdatedAt: expected, ctx: as("write"), userId: USER_ID });
+    expect(!missing.ok && missing.error.code).toBe("DUE_DATE_REQUIRED");
+
+    stub(formRepository, "get", async () =>
+      storedForm({ status: "draft", publishedVersion: null, dueAt: new Date(Date.now() - ONE_DAY).toISOString(), draft: publishedDefinition }),
+    );
+    const past = await formsService.publish({ id: FORM_ID, expectedUpdatedAt: expected, ctx: as("write"), userId: USER_ID });
+    expect(!past.ok && past.error.code).toBe("DUE_DATE_PAST");
+    expectNoWrites();
   });
 
-  test("a reader cannot rename and nothing is published", async () => {
-    transactionDecision("read");
-    const rename = spyOn(todoRepository, "rename");
-    restore.push(() => rename.mockRestore());
-    expect(await todosService.rename(input())).toMatchObject({ ok: false, error: { status: 403 } });
-    expect(rename).not.toHaveBeenCalled();
-    expect(events).toEqual(["lock"]);
+  test("a stale edit is refused", async () => {
+    const result = await formsService.update({ id: FORM_ID, title: "New", expectedUpdatedAt: "2020-01-01T00:00:00.000Z", ctx: as("write") });
+    expect(!result.ok && result.error.code).toBe("CONFLICT");
+    expectNoWrites();
   });
 
-  test("stale drafts conflict and unchanged titles write nothing", async () => {
-    transactionDecision("write");
-    const rename = spyOn(todoRepository, "rename");
-    restore.push(() => rename.mockRestore());
-    expect(await todosService.rename({ ...input(), expectedUpdatedAt: "2026-09-08T15:00:00.000Z" })).toMatchObject({ ok: false, error: { status: 409 } });
-    expect(await todosService.rename({ ...input(), title: todo.title })).toEqual({ ok: true, data: todo });
-    expect(rename).not.toHaveBeenCalled();
-    expect(events.filter((event) => event !== "lock")).toEqual([]);
+  test("who answers is fixed once responses exist", async () => {
+    stub(formRepository, "get", async () => storedForm({ responseCount: 3 }));
+    const result = await formsService.update({ id: FORM_ID, responseMode: "tracked", expectedUpdatedAt: expected, ctx: as("write") });
+    expect(!result.ok && result.error.code).toBe("MODE_LOCKED");
+    expectNoWrites();
   });
 
-  test("a missing todo is not found before any check", async () => {
-    const fake = transactionDecision("admin");
-    const lock = spyOn(todoRepository, "lock").mockResolvedValue(false);
-    restore.push(() => lock.mockRestore());
-    expect(await todosService.setCompleted({ ...input(), completed: true, locale: "en" })).toMatchObject({ ok: false, error: { status: 404 } });
-    expect(fake.calls).toEqual([]);
+  test("results wait for the form to close", async () => {
+    const result = await resultsService.results({ id: FORM_ID, ctx: as("admin") });
+    expect(!result.ok && result.error.code).toBe("RESULTS_NOT_READY");
   });
 });
 
-describe("todo reads", () => {
-  test("a denied subject reads nothing", async () => {
-    const get = spyOn(todoRepository, "get");
-    restore.push(() => get.mockRestore());
-    const result = await todosService.read({ id: TODO_ID, ctx: todoContext(userActor(), fakePermissions("none").permissions) });
-    expect(result).toMatchObject({ ok: false, error: { status: 403 } });
-    expect(get).not.toHaveBeenCalled();
+describe("responding through a share link", () => {
+  const answers = { name: "Ada", pick: "a" };
+
+  test("an anonymous form stores no identity, even from a signed-in person", async () => {
+    const insert = writes[8]!;
+    const result = await respondingService.submit({ token: TOKEN, answers, respondent: { userId: USER_ID } });
+    expect(result.ok).toBe(true);
+    expect(insert).toHaveBeenCalledTimes(1);
+    const [stored] = insert.mock.calls[0] as unknown as [{ userId: string | null; mode: string }];
+    expect(stored.userId).toBeNull();
+    expect(stored.mode).toBe("anonymous");
+    if (result.ok) expect(result.data.editable).toBe(false);
+
+    const read = await respondingService.readPublic({ token: TOKEN, respondent: { userId: USER_ID } });
+    expect(read.ok && read.data.own).toBeNull();
+    expect(read.ok && read.data.signedIn).toBe(false);
   });
 
-  test("the shown permission is the context's level", async () => {
-    const result = await todosService.read({ id: TODO_ID, ctx: todoContext(userActor(), fakePermissions("write").permissions) });
-    expect(result).toEqual({ ok: true, data: { ...todo, permission: "write" } });
+  test("a tracked form needs a signed-in account and records it", async () => {
+    stub(formRepository, "get", async () => storedForm({ responseMode: "tracked" }));
+    const insert = writes[8]!;
+    const anonymous = await respondingService.submit({ token: TOKEN, answers, respondent: null });
+    expect(!anonymous.ok && anonymous.error.code).toBe("UNAUTHENTICATED");
+    expect(insert).not.toHaveBeenCalled();
+
+    const signedIn = await respondingService.submit({ token: TOKEN, answers, respondent: { userId: USER_ID } });
+    expect(signedIn.ok).toBe(true);
+    const [stored] = insert.mock.calls[0] as unknown as [{ userId: string | null }];
+    expect(stored.userId).toBe(USER_ID);
+    if (signedIn.ok) expect(signedIn.data.editable).toBe(true);
+  });
+
+  test("answers after the due date are refused, before the sweep closes the form", async () => {
+    stub(formRepository, "get", async () => storedForm({ status: "open", dueAt: new Date(Date.now() - 1000).toISOString() }));
+    const result = await respondingService.submit({ token: TOKEN, answers, respondent: null });
+    expect(!result.ok && result.error.code).toBe("NOT_ACCEPTING");
+    const read = await respondingService.readPublic({ token: TOKEN, respondent: null });
+    expect(read.ok && read.data.accepting).toBe(false);
+    expectNoWrites();
+  });
+
+  test("refused answers name their questions", async () => {
+    const result = await respondingService.submit({ token: TOKEN, answers: { pick: "zzz" }, respondent: null });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error.code).toBe("INVALID_ANSWERS");
+    expect(result.error.params?.fields).toEqual({ name: "required", pick: "invalid" });
+    expectNoWrites();
+  });
+
+  test("a full form takes no further response", async () => {
+    stub(app.settings, "get", async () => 2);
+    stub(responseRepository, "count", async () => 2);
+    const result = await respondingService.submit({ token: TOKEN, answers, respondent: null });
+    expect(!result.ok && result.error.code).toBe("RESPONSE_LIMIT");
+  });
+
+  test("a revoked or unknown link opens nothing", async () => {
+    stub(linkRepository, "formIdForHash", async () => null);
+    const read = await respondingService.readPublic({ token: TOKEN, respondent: null });
+    expect(!read.ok && read.error.code).toBe("NOT_FOUND");
+    const submit = await respondingService.submit({ token: TOKEN, answers, respondent: null });
+    expect(!submit.ok && submit.error.code).toBe("NOT_FOUND");
+  });
+
+  test("a malformed token opens nothing and is never looked up", async () => {
+    const lookup = stub(linkRepository, "formIdForHash", async () => FORM_ID);
+    const read = await respondingService.readPublic({ token: "not-a-token", respondent: null });
+    expect(!read.ok && read.error.code).toBe("NOT_FOUND");
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  test("a draft opens nothing", async () => {
+    stub(formRepository, "get", async () => storedForm({ status: "draft", publishedVersion: null }));
+    const read = await respondingService.readPublic({ token: TOKEN, respondent: null });
+    expect(!read.ok && read.error.code).toBe("NOT_FOUND");
+  });
+
+  test("only tracked responses can be changed", async () => {
+    const result = await respondingService.updateOwn({ token: TOKEN, answers, respondent: { userId: USER_ID } });
+    expect(!result.ok && result.error.code).toBe("NOT_TRACKED");
+    expect(writes[9]).not.toHaveBeenCalled();
   });
 });
 
-describe("todo lists", () => {
-  const listSpy = () => {
-    const spy = spyOn(todoRepository, "list").mockResolvedValue({ items: [{ ...todo, permission: "admin" }], total: 1 });
-    restore.push(() => spy.mockRestore());
-    return spy;
+describe("export and responses", () => {
+  const exported = async (decision: Decision, choice: { responses: boolean; respondents: boolean }) => {
+    const result = await resultsService.exportForm({ id: FORM_ID, ...choice, ctx: as(decision) });
+    if (!result.ok) throw new Error(result.error.code);
+    let text = "";
+    for await (const chunk of result.data.chunks) text += chunk;
+    return JSON.parse(text) as { includes: unknown; summary: { responses: number }; responses?: { respondent: unknown; answers: unknown }[] };
   };
+  const row = { id: "r1", version: 1, submittedAt: "2026-12-20T10:00:00.000Z", updatedAt: "2026-12-20T10:00:00.000Z", userId: USER_ID, answers: { name: "Ada" } };
+  let names: ReturnType<typeof stub>;
+  let page: ReturnType<typeof stub>;
+  beforeEach(() => {
+    stub(formRepository, "get", async () => storedForm({ status: "closed", responseMode: "tracked", closedAt: "2026-12-21T10:00:00.000Z" }));
+    stub(resultRepository, "get", async () => ({
+      formId: FORM_ID,
+      version: 1,
+      summary: { responses: 1, timeline: [], questions: {} },
+      responseCount: 1,
+      computedAt: "2026-12-21T10:00:00.000Z",
+      stale: false,
+    }));
+    page = stub(responseRepository, "page", async () => [row]);
+    names = stub(responseRepository, "displayNames", async () => new Map([[USER_ID, "Ada Lovelace"]]));
+  });
 
-  test("a key bound to another app or without a scope lists nothing", async () => {
-    const list = listSpy();
-    for (const actor of [
-      serviceActor({ kind: "resource_bound", appId: "notes", resourceType: "todo", resourceId: TODO_ID }, ["read"]),
-      serviceActor({ kind: "resource_bound", appId: "todos", resourceType: "todo", resourceId: TODO_ID }, []),
-    ]) {
-      const result = await todosService.list({ status: "all", limit: 10, ctx: todoContext(actor, fakePermissions("none").permissions) });
-      expect(result).toMatchObject({ ok: false, error: { status: 403 } });
+  test("identifies nobody unless names were asked for, even for an admin", async () => {
+    const document = await exported("admin", { responses: true, respondents: false });
+    expect(document.includes).toEqual({ responses: true, respondents: false });
+    expect(document.responses).toHaveLength(1);
+    expect(document.responses![0]).toMatchObject({ respondent: null, answers: { name: "Ada" } });
+    expect(JSON.stringify(document.responses)).not.toContain(USER_ID);
+    expect(names).not.toHaveBeenCalled();
+  });
+
+  test("holds the names an admin asked for", async () => {
+    const document = await exported("admin", { responses: true, respondents: true });
+    expect(document.includes).toEqual({ responses: true, respondents: true });
+    expect(document.responses![0]!.respondent).toEqual({ userId: USER_ID, displayName: "Ada Lovelace" });
+  });
+
+  const attempt = (decision: Decision, respondents: boolean) =>
+    resultsService.exportForm({ id: FORM_ID, responses: true, respondents, ctx: as(decision), requestId: "req-1" });
+
+  test("an export with names is audited before anything is handed out", async () => {
+    const result = await attempt("admin", true);
+    expect(result.ok).toBe(true);
+    expect(page).not.toHaveBeenCalled();
+    expect(audited).toHaveBeenCalledTimes(1);
+    expect(audited.mock.calls[0]![0]).toMatchObject({
+      action: "forms.form.respondents.export",
+      actor: { userId: USER_ID, uid: "test" },
+      target: { type: "form", id: FORM_ID },
+      metadata: { actorKind: "user", responses: true },
+      requestId: "req-1",
+      result: { ok: true },
+    });
+  });
+
+  test("refused attempts to export names are audited", async () => {
+    for (const decision of ["none", "read", "write"] as const) {
+      audited.mockClear();
+      const result = await attempt(decision, true);
+      expect(!result.ok && result.error.code).toBe("FORBIDDEN");
+      expect(audited).toHaveBeenCalledTimes(1);
+      expect(audited.mock.calls[0]![0]).toMatchObject({ result: { ok: false, error: { status: 403 } } });
     }
-    expect(list).not.toHaveBeenCalled();
   });
 
-  test("a resource-bound key lists only its todo, capped by its scope", async () => {
-    const list = listSpy();
-    const actor = serviceActor({ kind: "resource_bound", appId: "todos", resourceType: "todo", resourceId: TODO_ID }, ["read"]);
-    const result = await todosService.list({ status: "all", limit: 10, ctx: todoContext(actor, fakePermissions("none").permissions) });
-    expect(list.mock.calls[0]?.[0]).toMatchObject({ boundTodoId: TODO_ID });
-    expect(result).toMatchObject({ ok: true, data: { items: [{ permission: "read" }] } });
-  });
-
-  test("an agent account lists what its own grants cover", async () => {
-    const list = listSpy();
-    const actor = serviceActor({ kind: "agent" }, ["write"]);
-    const result = await todosService.list({ status: "all", limit: 10, ctx: todoContext(actor, fakePermissions("none").permissions) });
-    expect(list.mock.calls[0]?.[0]).toMatchObject({
-      boundTodoId: null,
-      accessSubject: { type: "service_account", serviceAccountId: "22222222-2222-4222-8222-222222222222" },
+  test("without an audit record there is no export with names", async () => {
+    stub(audit, "recordResult", async () => {
+      throw new Error("audit storage unavailable");
     });
-    expect(result).toMatchObject({ ok: true, data: { items: [{ permission: "write" }] } });
-  });
-});
-
-describe("grant changes", () => {
-  const ctx = () => todoContext(userActor(), fakePermissions("none").permissions);
-  const share = () => {
-    entries.set("a1", manager("a1", USER_ID));
-    entries.set("a2", manager("a2", "44444444-4444-4444-8444-444444444444", "write"));
-    accessRows = [{ access_id: "a1" }, { access_id: "a2" }];
-  };
-
-  test("the last manager cannot be revoked or lowered", async () => {
-    transactionDecision("admin");
-    share();
-    expect(await todoAccessService.revoke({ todoId: TODO_ID, accessId: "a1", ctx: ctx(), locale: "en" }))
-      .toMatchObject({ ok: false, error: { code: "LAST_MANAGER", status: 409 } });
-    expect(await todoAccessService.update({ todoId: TODO_ID, accessId: "a1", permission: "write", ctx: ctx(), locale: "en" }))
-      .toMatchObject({ ok: false, error: { code: "LAST_MANAGER", status: 409 } });
-    expect(deleteAccess).not.toHaveBeenCalled();
-    expect(updateAccess).not.toHaveBeenCalled();
-    expect(events.some((event) => event.startsWith("publish"))).toBeFalse();
+    const result = await attempt("admin", true);
+    expect(!result.ok && result.error.status).toBe(500);
+    expect(page).not.toHaveBeenCalled();
+    expect(names).not.toHaveBeenCalled();
+    // An export without names does not depend on the audit log.
+    expect((await attempt("admin", false)).ok).toBe(true);
   });
 
-  test("resource-bound keys do not count as managers", async () => {
-    transactionDecision("admin");
-    share();
-    entries.set("a3", { id: "a3", principal: { type: "service_account", serviceAccountId: "s1" }, permission: "admin", createdAt: todo.createdAt } as AccessEntry);
-    accessRows.push({ access_id: "a3" });
-    kindRows = [{ id: "a3", kind: "resource_bound" }];
-    expect(await todoAccessService.revoke({ todoId: TODO_ID, accessId: "a1", ctx: ctx(), locale: "en" }))
-      .toMatchObject({ ok: false, error: { code: "LAST_MANAGER" } });
+  const listed = (decision: Decision, respondents: boolean) =>
+    resultsService.responses({ id: FORM_ID, limit: 50, respondents, ctx: as(decision), requestId: "req-2" });
+
+  test("a page of responses identifies nobody unless names were asked for, even for an admin", async () => {
+    const result = await listed("admin", false);
+    expect(result.ok && result.data.items).toMatchObject([{ respondent: null, answers: { name: "Ada" } }]);
+    expect(names).not.toHaveBeenCalled();
+    expect(audited).not.toHaveBeenCalled();
   });
 
-  test("another grant can go and announces the access change", async () => {
-    transactionDecision("admin");
-    share();
-    expect((await todoAccessService.revoke({ todoId: TODO_ID, accessId: "a2", ctx: ctx(), locale: "en" })).ok).toBeTrue();
-    expect(deleteAccess).toHaveBeenCalledTimes(1);
-    expect(events).toEqual(["lock", `publish:${TODO_ID}:access`, "wake"]);
+  test("a page with names is audited, allowed or refused", async () => {
+    const result = await listed("admin", true);
+    expect(result.ok && result.data.items[0]!.respondent).toEqual({ userId: USER_ID, displayName: "Ada Lovelace" });
+    const refused = await listed("write", true);
+    expect(!refused.ok && refused.error.code).toBe("FORBIDDEN");
+    expect(audited).toHaveBeenCalledTimes(2);
+    expect(audited.mock.calls[0]![0]).toMatchObject({
+      action: "forms.form.respondents.view",
+      actor: { userId: USER_ID },
+      target: { type: "form", id: FORM_ID },
+      metadata: { limit: 50, continued: false },
+      requestId: "req-2",
+      result: { ok: true },
+    });
+    expect(audited.mock.calls[1]![0]).toMatchObject({ result: { ok: false, error: { status: 403 } } });
   });
 
-  test("a writer cannot change grants", async () => {
-    transactionDecision("write");
-    share();
-    expect(await todoAccessService.revoke({ todoId: TODO_ID, accessId: "a2", ctx: ctx(), locale: "en" }))
-      .toMatchObject({ ok: false, error: { status: 403 } });
-    expect(deleteAccess).not.toHaveBeenCalled();
+  test("without an audit record there is no page with names", async () => {
+    stub(audit, "recordResult", async () => {
+      throw new Error("audit storage unavailable");
+    });
+    const result = await listed("admin", true);
+    expect(!result.ok && result.error.status).toBe(500);
+    expect((await listed("admin", false)).ok).toBe(true);
   });
 
-  test("an inactive authority is refused before the todo is locked", async () => {
-    const fake = transactionDecision("admin");
-    authorityLocked = false;
-    expect(await todoAccessService.revoke({ todoId: TODO_ID, accessId: "a2", ctx: ctx(), locale: "en" }))
-      .toMatchObject({ ok: false, error: { status: 403 } });
-    expect(events).toEqual([]);
-    expect(fake.calls).toEqual([]);
+  test("an export without names is not audited", async () => {
+    await attempt("admin", false);
+    await attempt("read", false);
+    expect(audited).not.toHaveBeenCalled();
+  });
+
+  test("without responses it is the form and its evaluation only", async () => {
+    const document = await exported("write", { responses: false, respondents: false });
+    expect(document.includes).toEqual({ responses: false, respondents: false });
+    expect(document).not.toHaveProperty("responses");
+    expect(document.summary.responses).toBe(1);
+    expect(page).not.toHaveBeenCalled();
   });
 });

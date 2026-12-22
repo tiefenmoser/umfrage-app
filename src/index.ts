@@ -1,30 +1,38 @@
 import { middleware, type AuthContext } from "@k2b/cloud/server";
 import { Hono } from "hono";
-import { websocket } from "hono/bun";
 import apiRoutes from "./api";
-import { todosCapabilities } from "./capabilities";
-import { app } from "./config";
-import pageRoutes from "./frontend";
+import { app, SHARE_PREFIX } from "./config";
+import pageRoutes, { shareRoutes } from "./frontend";
 import { migrate } from "./migrate";
-import { todosLive, todosLiveChannels } from "./service";
+import { startLifecycle } from "./service";
 
 const router = new Hono<AuthContext>()
   .use("*", middleware.logger())
   .use("*", middleware.runtime())
   .use("*", middleware.settings())
-  // The platform live socket: one per application, with the channels the service authorizes.
-  .route("/api/todos/live", todosLive.routes(todosLiveChannels))
-  .route("/api/todos", apiRoutes)
-  .route("/app/todos", pageRoutes);
+  .route("/api/forms", apiRoutes)
+  .route("/app/forms", pageRoutes)
+  .route(SHARE_PREFIX, shareRoutes);
+
+let lifecycle: { stop(): Promise<void> } | null = null;
 
 const result = await app.start({
   port: Number(process.env.PORT ?? 3000),
   fetch: router.fetch,
   openapi: apiRoutes,
-  capabilities: todosCapabilities,
-  lifecycle: { setup: migrate },
+  lifecycle: {
+    setup: migrate,
+    // Closes forms at their due date and hands them to the results job, which evaluates and announces.
+    start: async () => {
+      lifecycle = await startLifecycle();
+    },
+    stop: async () => {
+      await lifecycle?.stop();
+      lifecycle = null;
+    },
+  },
 });
 
-export default { ...result, websocket };
+export default result;
 
 export type { ApiType } from "./api";

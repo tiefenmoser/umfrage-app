@@ -1,5 +1,5 @@
 {
-  "name": "cloud-app-starter",
+  "name": "cloud-forms",
   "version": "0.0.0",
   "private": true,
   "type": "module",
@@ -7,13 +7,13 @@
   "scripts": {
     "setup": "\"$npm_execpath\" scripts/setup.ts",
     "start": "cd dist && \"$npm_execpath\" --env-file=../.env.local server.js",
-    "dev": "NODE_ENV=development APP_ID=todos APP_DIR=. \"$npm_execpath\" --preload=./node_modules/@k2b/cloud/scripts/preload.ts --watch src/index.ts",
-    "build": "APP_ID=todos APP_DIR=. \"$npm_execpath\" node_modules/@k2b/cloud/scripts/build.ts",
-    "image": "\"$npm_execpath\" run build && docker build -t cloud-todos .",
+    "dev": "NODE_ENV=development APP_ID=forms APP_DIR=. \"$npm_execpath\" --preload=./node_modules/@k2b/cloud/scripts/preload.ts --watch src/index.ts",
+    "build": "APP_ID=forms APP_DIR=. \"$npm_execpath\" node_modules/@k2b/cloud/scripts/build.ts",
+    "image": "\"$npm_execpath\" run build && docker build -t cloud-forms .",
     "typecheck": "tsc -p tsconfig.json --noEmit --pretty false",
     "test": "\"$npm_execpath\" test --isolate",
-    "test:ssr": "APP_ID=todos APP_DIR=. \"$npm_execpath\" tests/workspace.ssr.ts",
-    "check": "\"$npm_execpath\" run typecheck && \"$npm_execpath\" test"
+    "test:ssr": "APP_ID=forms APP_DIR=. \"$npm_execpath\" tests/workspace.ssr.ts",
+    "check": "\"$npm_execpath\" run typecheck && \"$npm_execpath\" run test"
   },
   "dependencies": {
     "@k2b/ssr": "0.25.0",
