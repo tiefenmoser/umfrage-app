@@ -128,7 +128,7 @@ const readResponses = async (input: ResponsesInput): Promise<Result<ResponsesPag
     const last = rows.at(-1);
     return ok({
       items: await withRespondents(form, rows, input.respondents),
-      nextCursor: rows.length === input.limit && last ? encodeCursor({ submittedAt: last.submittedAt, id: last.id }) : null,
+      nextCursor: rows.length === input.limit && last ? encodeCursor(last.cursor) : null,
     });
   } catch (error) {
     log.error("Could not read responses", { formId: input.id, error: message(error) });
@@ -210,8 +210,7 @@ const prepareExport = async (input: ExportInput): Promise<Result<ExportStream>> 
             first = false;
           }
           if (rows.length < EXPORT_BATCH) break;
-          const last = rows[rows.length - 1]!;
-          after = { submittedAt: last.submittedAt, id: last.id };
+          after = rows[rows.length - 1]!.cursor;
         }
       } catch (error) {
         // The status is already sent: record the reason here and let the download break off.

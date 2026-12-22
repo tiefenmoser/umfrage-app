@@ -35,13 +35,14 @@ managers can display it again, and rotating it revokes the old link.
 
 - **anonymous** (default): anyone with the link may submit. The response stores
   **no user ID, no IP, no user agent, even if the respondent happens to be
-  signed in**. The IP is used only in memory for `rateLimit({ keyBy: "ip" })` /
-  `clientIp(c)`.
+  signed in**. Rate limits keep the IP, or the account ID
+  of a signed-in person, as a short-lived counter key that names neither the
+  form nor the response.
 - **tracked**: submitting requires `auth.requireUser()`. Without a session the
   page redirects to sign-in and back. The response stores `user_id`, and
   `UNIQUE (form_id, user_id)` allows one response per account.
-- The mode is **immutable once the first response exists**. Otherwise a
-  switch would relabel answers collected under different terms. The fill page
+- The mode is **immutable once the form is published**. Otherwise a switch
+  could record the account of someone who was told the form is anonymous. The fill page
   states the mode plainly ("Your answers are anonymous" / "Your name is
   recorded with your answers").
 
@@ -103,7 +104,8 @@ once it has answers.
   bounded keyset batches with each type's `aggregate()` unless a current
   result exists, and writes `forms.results(form_id, computed_at, summary jsonb)`.
   After that commit it sends one "results ready" notification to the form's
-  creator, with the idempotency key `results-ready:<form>:<computedAt>`.
+  creator, if they may still read the form, with the idempotency key
+  `results-ready:<form>:<computedAt>`.
 - Collaborators with `write` can close a form early (same close-and-evaluate
   path) or reopen it (the old results are marked stale).
 
@@ -160,7 +162,8 @@ audited. `GET /:id/responses` follows the same rules: `respondents=true` needs
 
 Per form: 200 questions, 100 options per question, 256 KiB definition, 10,000
 responses (a setting). Answers: short text 500 chars, long text 10,000 chars.
-Public routes: 20 submits per IP per 10 min and 120 reads per minute. Export
+Public routes: 20 submits per signed-in account and 300 per IP (visitors) per
+10 min, and 120 reads per IP and minute. Export
 batch size 1,000. List page size max 100. Scan: 100 forms closed per tick.
 
 ## 3. Routes and surfaces

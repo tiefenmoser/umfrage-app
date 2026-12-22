@@ -1,5 +1,5 @@
 import { sql } from "@k2b/cloud";
-import { buildAccessPrincipalCondition, type AccessSubject, type PermissionLevel } from "@k2b/cloud/server";
+import { buildAccessPrincipalCondition, getEffectivePermissions, type AccessSubject, type PermissionLevel } from "@k2b/cloud/server";
 import { escapeLikePattern, toPgUuidArray } from "@k2b/cloud/services";
 import type { Form, FormListQuery, FormStatus, ResponseMode, VisibleForm } from "../contracts";
 import type { FormDefinition } from "../domain/definition";
@@ -122,6 +122,15 @@ export const formRepository = {
       SELECT ${formColumns()}, f.draft, f.locale FROM forms.forms f WHERE f.id = ${id}::uuid
     `;
     return row ? { ...mapForm(row), draft: jsonValue(row.draft), locale: row.locale } : null;
+  },
+
+  /** What a person's current grants on a form allow, their groups' included. */
+  userPermission: async (id: string, userId: string, db: SqlClient = sql): Promise<PermissionLevel> => {
+    const [permission] = await getEffectivePermissions(
+      { accessIds: sql`SELECT access_id FROM forms.form_access WHERE form_id = ${id}::uuid`, subjects: [{ type: "user", userId }] },
+      db,
+    );
+    return permission ?? "none";
   },
 
   /** Locks the row for the rest of the transaction; false when it does not exist. */

@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { createMiddleware } from "hono/factory";
 import { z } from "zod";
 import { AccessEntrySchema, ErrorResponseSchema, MessageResponseSchema, type WidgetResponse } from "@k2b/cloud/contracts";
-import { auth, expectUserBackedActor, getLocale, getUserBackedActor, jsonResponse, middleware, rateLimit, v, type AuthContext } from "@k2b/cloud/server";
+import { auth, getLocale, getUserBackedActor, jsonResponse, middleware, rateLimit, v, type AuthContext } from "@k2b/cloud/server";
 import {
   CreateFormSchema,
   ExportQuerySchema,
@@ -103,7 +103,7 @@ const signedIn = new Hono<FormsEnv>()
     }),
     auth.requireUser(),
     v("json", CreateFormSchema),
-    async (c) => respond(c, formsService.create({ data: c.req.valid("json"), userId: expectUserBackedActor(c).id, locale: getLocale(c) }), 201),
+    async (c) => respond(c, formsService.create({ data: c.req.valid("json"), ctx: c.get("form"), locale: getLocale(c) }), 201),
   )
   .get(
     "/:id",

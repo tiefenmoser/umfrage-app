@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { storableText } from "../text";
 import { defineQuestionType, isUnanswered, mean, median } from "./types";
 
 export const ScaleSummarySchema = z
@@ -40,8 +41,8 @@ const LinearScaleConfigSchema = z
   .object({
     min: z.union([z.literal(0), z.literal(1)]),
     max: z.number().int().min(2).max(10),
-    minLabel: z.string().trim().max(60).optional(),
-    maxLabel: z.string().trim().max(60).optional(),
+    minLabel: z.string().overwrite(storableText).trim().max(60).optional(),
+    maxLabel: z.string().overwrite(storableText).trim().max(60).optional(),
   })
   .strict();
 type LinearScaleConfig = z.infer<typeof LinearScaleConfigSchema>;

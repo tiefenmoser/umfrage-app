@@ -25,7 +25,7 @@ import { createSignal, Index, onCleanup, Show } from "solid-js";
 import { Dynamic } from "solid-js/web";
 import { apiClient } from "../api/client";
 import type { FormDetail, ResponseMode } from "../contracts";
-import { DEFINITION_SCHEMA_VERSION, MAX_QUESTIONS, type Question } from "../domain/definition";
+import { DEFINITION_SCHEMA_VERSION, MAX_QUESTIONS, publishIssues, type Question } from "../domain/definition";
 import { formKind } from "../domain/form-kinds";
 import { questionTypes, type QuestionTypeId } from "../domain/question-types";
 import { messages, type Messages } from "../i18n";
@@ -94,7 +94,7 @@ const SettingsDialog = (props: { form: FormDetail; timeZone: string; open: boole
     },
   });
   onCleanup(() => save.abort());
-  const locked = () => props.form.responseCount > 0;
+  const locked = () => props.form.publishedVersion !== null;
   return (
     <Dialog
       title={t().formSettings}
@@ -211,6 +211,9 @@ export default function FormEditor(props: Props) {
     if (draft.dirty()) return t().saveFirst;
     if (form().status === "closed") return t().closedNoPublish;
     if (questions().length === 0) return t().addQuestionFirst;
+    if (publishIssues({ schemaVersion: DEFINITION_SCHEMA_VERSION, kind: form().kind, questions: questions() }, null).includes("min_exceeds_options")) {
+      return t().minExceedsOptions;
+    }
     if (!form().dueAt) return t().dueDateFirst;
     if (form().status === "open" && !form().unpublishedChanges) return t().nothingToPublish;
     return undefined;

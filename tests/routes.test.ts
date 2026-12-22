@@ -2,10 +2,16 @@ import { afterEach, describe, expect, mock, test } from "bun:test";
 import { TOKEN } from "./fixtures";
 
 // Rate limits need Cloud's Redis, bound at app.start(); these tests check routing and envelopes.
+const limits: unknown[] = [];
+let signedInUser: { id: string } | null = null;
 const realServer = await import("@k2b/cloud/server");
 mock.module("@k2b/cloud/server", () => ({
   ...realServer,
-  rateLimit: () => async (_c: unknown, next: () => Promise<void>) => next(),
+  rateLimit: (config: unknown) => async (_c: unknown, next: () => Promise<void>) => {
+    limits.push(config);
+    return next();
+  },
+  getUserBackedActor: () => signedInUser,
 }));
 
 const { default: api } = await import("../src/api");
@@ -24,6 +30,8 @@ const stub = <K extends keyof typeof respondingService>(key: K, implementation: 
 };
 afterEach(() => {
   for (const reset of restore.splice(0).reverse()) reset();
+  limits.length = 0;
+  signedInUser = null;
 });
 
 const publicForm = {
@@ -109,6 +117,22 @@ describe("routes", () => {
     expect(body.fields).toEqual({ name: "required" });
     // The message is the person's language, not the service's words.
     expect(body.message).toBe("Some answers need your attention.");
+  });
+
+  test("people behind one address have room; a signed-in person has a limit of their own", async () => {
+    stub("submit", async () => ({ ok: true, data: { submittedAt: "2026-12-21T10:00:00.000Z", editable: false } }));
+    stub("updateOwn", async () => ({ ok: true, data: { submittedAt: "2026-12-21T10:00:00.000Z", editable: true } }));
+    const send = (path: string, method: string) =>
+      api.request(`/public/${TOKEN}${path}`, { method, headers: { "content-type": "application/json" }, body: JSON.stringify({ answers: {} }) });
+    await send("/responses", "POST");
+    signedInUser = { id: "11111111-1111-4111-8111-111111111111" };
+    await send("/responses", "POST");
+    await send("/responses/mine", "PUT");
+    expect(limits).toEqual([
+      { keyBy: "ip", limitPerSecond: 300, windowSecs: 600 },
+      { keyBy: "user", limitPerSecond: 20, windowSecs: 600 },
+      { keyBy: "user", limitPerSecond: 20, windowSecs: 600 },
+    ]);
   });
 
   test("a stored response answers 201", async () => {

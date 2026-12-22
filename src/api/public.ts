@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { createMiddleware } from "hono/factory";
 import { ErrorResponseSchema } from "@k2b/cloud/contracts";
 import { auth, getUserBackedActor, jsonResponse, middleware, rateLimit, v, type AuthContext } from "@k2b/cloud/server";
 import { PublicFormSchema, SubmitResponseSchema, SubmitResultSchema, TokenParamSchema } from "../contracts";
@@ -8,8 +9,18 @@ import { ErrorWithFieldsSchema, respond } from "./shared";
 // Cloud's `limitPerSecond` is the number of requests allowed per `windowSecs` window.
 /** Visitors read a form at most this often per IP and window. */
 const READ_LIMIT = { keyBy: "ip", limitPerSecond: 120, windowSecs: 60 } as const;
-/** Submissions and edits per IP and window. */
-const WRITE_LIMIT = { keyBy: "ip", limitPerSecond: 20, windowSecs: 600 } as const;
+/** Submissions and edits of one signed-in person per window, wherever they are. */
+const USER_WRITE_LIMIT = { keyBy: "user", limitPerSecond: 20, windowSecs: 600 } as const;
+/**
+ * Submissions of visitors without a session per IP and window. An office or a lecture hall
+ * shares one address, so this leaves room for a room full of people; refused ones count too.
+ */
+const VISITOR_WRITE_LIMIT = { keyBy: "ip", limitPerSecond: 300, windowSecs: 600 } as const;
+
+const limitUserWrites = rateLimit(USER_WRITE_LIMIT);
+const limitVisitorWrites = rateLimit(VISITOR_WRITE_LIMIT);
+/** Runs after `requireRole("*")`. The keys name a person or an address, never the form they answer. */
+const limitWrites = createMiddleware<AuthContext>((c, next) => (getUserBackedActor(c) ? limitUserWrites(c, next) : limitVisitorWrites(c, next)));
 
 /**
  * The person behind a request, if signed in. The service reads it only for a
@@ -60,7 +71,7 @@ export const publicApi = new Hono<AuthContext>()
       summary: "Answer a shared form",
       responses: { 201: jsonResponse(SubmitResultSchema, "Response saved"), ...writeErrors },
     }),
-    rateLimit(WRITE_LIMIT),
+    limitWrites,
     v("param", TokenParamSchema),
     v("json", SubmitResponseSchema),
     async (c) =>
@@ -77,7 +88,7 @@ export const publicApi = new Hono<AuthContext>()
       summary: "Change one's own response to a tracked form",
       responses: { 200: jsonResponse(SubmitResultSchema, "Response updated"), ...writeErrors },
     }),
-    rateLimit(WRITE_LIMIT),
+    limitWrites,
     v("param", TokenParamSchema),
     v("json", SubmitResponseSchema),
     async (c) =>

@@ -66,7 +66,8 @@ const rememberAnswered = (token: string, at: string) => {
 export default function FormFill(props: Props) {
   const locale = useLocale();
   const t = () => messages.resolve([locale()]).t;
-  const definition = () => props.form.definition as FormDefinition;
+  /** The published questions; read again when the form was published anew while this page was open. */
+  const [definition, setDefinition] = createSignal(props.form.definition as FormDefinition);
   const questions = (): Question[] => definition().questions;
   const tracked = () => props.form.responseMode === "tracked";
 
@@ -90,16 +91,17 @@ export default function FormFill(props: Props) {
     if (errors()[id]) setErrors(({ [id]: _, ...rest }) => rest);
   };
 
-  /** The answers that were given: an empty text or choice counts as no answer. */
-  const submitted = (): Answers =>
-    Object.fromEntries(
-      Object.entries(answers()).filter(([, value]) => !(value === undefined || value === null || value === "" || (Array.isArray(value) && value.length === 0))),
-    );
+  /** Shows the questions the form has now; the answers given so far stay. */
+  const refreshDefinition = async (abortSignal: AbortSignal) => {
+    const response = await apiClient.public[":token"].$get({ param: { token: props.token } }, { init: { signal: abortSignal } });
+    if (!response.ok) throw new Error(t().formChangedReload);
+    setDefinition(((await response.json()) as PublicForm).definition as FormDefinition);
+  };
 
   const submit = mutation.create<SubmitResult, void>({
     // A form save reads and checks its fields on every run, a retry included.
     mutation: async (_, { abortSignal }) => {
-      const checked = validateAnswers(definition(), submitted());
+      const checked = validateAnswers(definition(), answers());
       if (!checked.ok) throw new Error(t().submitFailed);
       const found = Object.entries(checked.data.errors);
       if (found.length > 0) {
@@ -115,7 +117,9 @@ export default function FormFill(props: Props) {
         const body = ((await response.json().catch(() => null)) ?? {}) as RefusedBody;
         if (body.fields) {
           setErrors(Object.fromEntries(Object.entries(body.fields).map(([id, issue]) => [id, issueLabel(t(), issue)])));
-          throw new AnswersRefused(body.message ?? t().answersNeedAttention({ count: Object.keys(body.fields).length }));
+          // This page checked the same answers first: the form was published again since it was opened.
+          await refreshDefinition(abortSignal);
+          throw new AnswersRefused(t().formChanged);
         }
         throw new Error(body.message ?? t().submitFailed);
       }

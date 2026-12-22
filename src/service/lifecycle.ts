@@ -106,13 +106,15 @@ const evaluateClosed = async (formId: string, signal: AbortSignal): Promise<void
 /**
  * Announces the stored evaluation after its commit. The idempotency key names the evaluation,
  * so a retried send is not delivered twice; a newer evaluation of a reopened form is announced
- * again. Without a creator or with notifications off it is only marked as done.
+ * again. Without a creator, with notifications off, or when the creator may no longer read the
+ * form, it is only marked as done: the message names the form and its response count.
  */
 const announce = async (formId: string): Promise<void> => {
   const pending = await resultRepository.pendingNotification(formId);
   if (!pending) return;
   const enabled = await app.settings.get("forms.results_notifications_enabled").catch(() => true);
-  if (enabled && pending.createdBy) {
+  // Checked right before the send; a failed check fails the run, which is tried again.
+  if (enabled && pending.createdBy && (await formRepository.userPermission(formId, pending.createdBy)) !== "none") {
     await notifications.send(app.notifications.resultsReady, {
       recipient: { userId: pending.createdBy },
       data: { formId: pending.formId, title: pending.title, responses: pending.responses },

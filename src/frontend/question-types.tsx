@@ -45,11 +45,16 @@ type ChoiceConfig = { options: ChoiceOption[]; minSelected?: number; maxSelected
 const OptionsEditor = (props: { config: unknown; onChange: (config: unknown) => void; multiple?: boolean }) => {
   const t = useT();
   const config = () => props.config as ChoiceConfig;
-  const setOptions = (options: ChoiceOption[]) => props.onChange({ ...config(), options });
+  /** With fewer options left, "at least" goes down with them: nobody could choose more than there are. */
+  const setOptions = (options: ChoiceOption[]) => {
+    const { minSelected } = config();
+    props.onChange({ ...config(), options, ...(minSelected !== undefined ? { minSelected: Math.min(minSelected, options.length) } : {}) });
+  };
   const setBound = (key: "minSelected" | "maxSelected", value: string) => {
     const { [key]: _old, ...rest } = config();
     const parsed = number(value);
-    props.onChange(parsed === undefined ? rest : { ...rest, [key]: Math.max(key === "minSelected" ? 0 : 1, Math.round(parsed)) });
+    const [low, high] = key === "minSelected" ? [0, config().options.length] : [1, MAX_OPTIONS];
+    props.onChange(parsed === undefined ? rest : { ...rest, [key]: Math.min(high, Math.max(low, Math.round(parsed))) });
   };
   return (
     <>
@@ -81,7 +86,7 @@ const OptionsEditor = (props: { config: unknown; onChange: (config: unknown) => 
       <Show when={props.multiple}>
         <Field.Row>
           <Field label={t().minSelected} optional={t().optional}>
-            <Input type="number" min={0} max={MAX_OPTIONS} value={config().minSelected?.toString() ?? ""} onInput={(value) => setBound("minSelected", value)} />
+            <Input type="number" min={0} max={config().options.length} value={config().minSelected?.toString() ?? ""} onInput={(value) => setBound("minSelected", value)} />
           </Field>
           <Field label={t().maxSelected} optional={t().optional}>
             <Input type="number" min={1} max={MAX_OPTIONS} value={config().maxSelected?.toString() ?? ""} onInput={(value) => setBound("maxSelected", value)} />
@@ -181,13 +186,25 @@ const TextAnswer = (multiline: boolean) => (props: AnswerProps) => (
   />
 );
 
+type ScaleConfig = { min: number; max: number; minLabel?: string; maxLabel?: string };
+
+/** The words an editor gave a step of a linear scale: only its two ends have any, a rating has none. */
+const stepLabel = (config: ScaleConfig, step: number): string | undefined =>
+  (step === config.min ? config.minLabel : step === config.max ? config.maxLabel : undefined) || undefined;
+
 const ScaleAnswer = (props: AnswerProps) => {
-  const config = () => props.question.config as { min: number; max: number };
+  const config = () => props.question.config as ScaleConfig;
+  const options = () =>
+    Array.from({ length: config().max - config().min + 1 }, (_, index) => {
+      const step = config().min + index;
+      const words = stepLabel(config(), step);
+      return { value: String(step), label: words ? `${step} – ${words}` : String(step) };
+    });
   return (
     <Choice
       name={props.question.id}
       disabled={props.disabled}
-      options={Array.from({ length: config().max - config().min + 1 }, (_, index) => String(config().min + index))}
+      options={options()}
       value={typeof props.value === "number" ? String(props.value) : undefined}
       onChange={(value) => props.onChange(Number(value))}
     />
@@ -225,6 +242,12 @@ const ScaleResult = (props: { question: Question; summary: QuestionSummary }) =>
   const t = useT();
   const locale = useLocale();
   const summary = () => props.summary as ScaleSummary;
+  /** What the ends of the scale mean, under the chart: the axis has no room for words. */
+  const ends = () =>
+    [summary().min, summary().max].flatMap((step) => {
+      const words = stepLabel(props.question.config as ScaleConfig, step);
+      return words ? [`${step} – ${words}`] : [];
+    });
   return (
     <>
       <Facts
@@ -238,6 +261,9 @@ const ScaleResult = (props: { question: Question; summary: QuestionSummary }) =>
       <Canvas label={props.question.title} height={240}>
         <Chart.Bar style={{ height: "100%" }} data={summary().counts.map((count, index) => ({ label: String(summary().min + index), value: count }))} />
       </Canvas>
+      <Show when={ends().length > 0}>
+        <Text type="meta">{ends().join(" · ")}</Text>
+      </Show>
     </>
   );
 };

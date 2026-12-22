@@ -4,6 +4,7 @@ import { FormDefinitionSchema, QuestionIdSchema } from "./domain/definition";
 import { FormSummarySchema } from "./domain/evaluation";
 import { FormKindIdSchema } from "./domain/form-kinds";
 import { QuestionTypeIdSchema } from "./domain/question-types";
+import { storableText } from "./domain/text";
 
 export const FormIdSchema = z.string().uuid();
 export const FormStatusSchema = z.enum(["draft", "open", "closed"]);
@@ -64,7 +65,7 @@ export const FormDetailSchema = VisibleFormSchema.extend({
 export const FormListQuerySchema = z
   .object({
     status: z.enum(["all", "draft", "open", "closed"]).default("all"),
-    query: z.string().trim().max(200).optional(),
+    query: z.string().overwrite(storableText).trim().max(200).optional(),
     limit: z.coerce.number().int().min(1).max(100).default(100),
   })
   .strict();
@@ -76,8 +77,8 @@ export const FormListResponseSchema = z
   })
   .strict();
 
-const TitleSchema = z.string().trim().min(1).max(200);
-const DescriptionSchema = z.string().trim().max(2000);
+const TitleSchema = z.string().overwrite(storableText).trim().min(1).max(200);
+const DescriptionSchema = z.string().overwrite(storableText).trim().max(2000);
 const ExpectedSchema = z.string().datetime();
 
 export const CreateFormSchema = z

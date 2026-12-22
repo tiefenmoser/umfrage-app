@@ -22,6 +22,9 @@ export type StoredResponse = {
   updatedAt: string;
 };
 
+/** A row of a page with the position to continue after it. */
+export type PagedResponse = StoredResponse & { cursor: ResponseCursor };
+
 const mapResponse = (row: DbResponse): StoredResponse => ({
   id: row.id,
   version: row.form_version,
@@ -31,14 +34,26 @@ const mapResponse = (row: DbResponse): StoredResponse => ({
   updatedAt: new Date(row.updated_at).toISOString(),
 });
 
-/** A keyset position: the submission time and ID of the last row read. */
+/**
+ * A keyset position: the submission time and ID of the last row read. The time keeps the
+ * microseconds of the column (`2026-12-21T10:00:00.123456Z`); a JavaScript date would cut
+ * them off, and the last row of a page would sort after its own cursor and be read again.
+ */
 export type ResponseCursor = { submittedAt: string; id: string };
 
 export const encodeCursor = (cursor: ResponseCursor): string => Buffer.from(JSON.stringify(cursor)).toString("base64url");
+
+/** A UTC time with microseconds that names a real calendar date; Postgres refuses any other. */
+const isPosition = (value: string): boolean => {
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/.test(value)) return false;
+  const date = new Date(value);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 19) === value.slice(0, 19);
+};
+
 export const decodeCursor = (value: string): ResponseCursor | null => {
   try {
     const parsed = JSON.parse(Buffer.from(value, "base64url").toString("utf8")) as Partial<ResponseCursor>;
-    if (typeof parsed.submittedAt !== "string" || Number.isNaN(Date.parse(parsed.submittedAt))) return null;
+    if (typeof parsed.submittedAt !== "string" || !isPosition(parsed.submittedAt)) return null;
     if (typeof parsed.id !== "string" || !/^[0-9a-f-]{36}$/i.test(parsed.id)) return null;
     return { submittedAt: parsed.submittedAt, id: parsed.id };
   } catch {
@@ -91,20 +106,25 @@ export const responseRepository = {
     return row ? mapResponse(row) : null;
   },
 
-  /** One page in submission order; the ID breaks ties, so the cursor always advances. */
+  /**
+   * One page in submission order; the ID breaks ties, so the cursor always advances. The
+   * position goes in and out as text, because a JavaScript date holds only milliseconds.
+   */
   page: async (
     input: { formId: string; after: ResponseCursor | null; limit: number },
     db: SqlClient = sql,
-  ): Promise<StoredResponse[]> => {
-    const rows = await db<DbResponse[]>`
-      SELECT id, form_version, user_id, answers, submitted_at, updated_at FROM forms.responses
+  ): Promise<PagedResponse[]> => {
+    const rows = await db<(DbResponse & { position: string })[]>`
+      SELECT id, form_version, user_id, answers, submitted_at, updated_at,
+        to_char(submitted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS position
+      FROM forms.responses
       WHERE form_id = ${input.formId}::uuid
-        AND (${input.after?.submittedAt ?? null}::timestamptz IS NULL
-          OR (submitted_at, id) > (${input.after?.submittedAt ?? null}::timestamptz, ${input.after?.id ?? null}::uuid))
+        AND (${input.after?.submittedAt ?? null}::text IS NULL
+          OR (submitted_at, id) > (${input.after?.submittedAt ?? null}::text::timestamptz, ${input.after?.id ?? null}::uuid))
       ORDER BY submitted_at, id
       LIMIT ${input.limit}
     `;
-    return rows.map(mapResponse);
+    return rows.map((row) => ({ ...mapResponse(row), cursor: { submittedAt: row.position, id: row.id } }));
   },
 
   displayNames: async (userIds: readonly string[], db: SqlClient = sql): Promise<Map<string, string>> => {

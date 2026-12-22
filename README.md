@@ -71,23 +71,30 @@ the Linux binary of `@napi-rs/canvas` that the build needs.
   prefix, below which Cloud's logs redact the whole path.
 - **Anonymous forms** (the default) never store a user, IP address or browser
   signature with a response. A database check enforces that anonymous
-  responses carry no user. Repeat answers are limited only by a per-IP rate
-  limit and by a note in the respondent's own browser, which the server never
-  reads.
+  responses carry no user. Repeat answers are limited only by a rate limit and
+  by a note in the respondent's own browser, which the server never reads.
+- **Rate limits** on submissions and edits: 20 per 10 minutes for a signed-in
+  account, 300 per 10 minutes and IP address for visitors, so people behind one
+  shared address (an office, a class) can all answer.
 - **Tracked forms** can only be answered with a Cloud account. Each account
   answers once and may change its response until the due date. Visitors
   without a session are sent to sign in and back. Who answers cannot change
-  once the first response exists.
+  once the form is published, so what a respondent was told stays true.
 - **Lifecycle.** A form needs a future due date to publish. Responses are
   refused after the due date even before the scan (every minute) closes the
   form. Editors may close a form early or reopen it with a new due
   date. Published questions keep their type, so answers stay comparable across
-  versions; every response records the version it answered.
+  versions; every response records the version it answered. Answers to questions
+  a newer version no longer has are dropped when a respondent sends or changes
+  a response. A multiple-choice question that asks for more choices than it has
+  options cannot be published.
 - **Results.** Until a form closes, collaborators see only the response count.
   After closing, the scan hands the form to the `forms:results` job
   (`@k2b/sync`, one coalesced job per form). The job evaluates the responses
   once, stores the summary and, after that commit, notifies the form's creator
-  (unless `forms.results_notifications_enabled` is off). A failed run is
+  (unless `forms.results_notifications_enabled` is off or the creator may no
+  longer read the form). "Responses over time" counts days in Cloud's time zone
+  (`app.timezone`); `summary.timeZone` names it. A failed run is
   retried over about four hours; after the last attempt the form is marked in
   `forms.result_failures` and left alone until it is closed or reopened again.
   If the stored summary is missing or outdated, the results page computes it on
@@ -123,7 +130,8 @@ bun run test:ssr   # WSL, Linux or macOS
 
 `bun run check` runs the type check and every test file in its own module
 registry (`bun test --isolate`), because the service and route tests replace
-modules. Then open the app through the gateway: `/app/forms` redirects
+modules. `tests/postgres.test.ts` runs only when `CLOUD_TEST_DATABASE_URL` names
+a throwaway Postgres database ending in `_test`. Then open the app through the gateway: `/app/forms` redirects
 unauthenticated visitors to sign-in, `/public/forms/app.css` returns 200, and
 a share link opens without signing in.
 

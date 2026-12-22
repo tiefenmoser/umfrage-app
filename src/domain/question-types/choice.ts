@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { storableText } from "../text";
 import { defineQuestionType, isUnanswered } from "./types";
 
 export const MAX_OPTIONS = 100;
@@ -7,7 +8,7 @@ export const OptionIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,40}$/);
 const OptionSchema = z
   .object({
     id: OptionIdSchema,
-    label: z.string().trim().min(1).max(200),
+    label: z.string().overwrite(storableText).trim().min(1).max(200),
   })
   .strict();
 export type ChoiceOption = z.infer<typeof OptionSchema>;
@@ -87,6 +88,12 @@ const MultipleConfigSchema = z
     message: "minSelected must not exceed maxSelected",
   });
 type MultipleConfig = z.infer<typeof MultipleConfigSchema>;
+
+/** More options must be chosen than the question has, so nobody can answer it. */
+export const hasUnreachableMinimum = (config: unknown): boolean => {
+  const { minSelected, options } = config as MultipleConfig;
+  return minSelected !== undefined && minSelected > options.length;
+};
 
 export const multipleChoice = defineQuestionType<MultipleConfig, string[], ChoiceSummary>({
   id: "multiple_choice",

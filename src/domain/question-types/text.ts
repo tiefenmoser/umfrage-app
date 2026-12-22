@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { storableText } from "../text";
 import { defineQuestionType, isUnanswered } from "./types";
 
 /** Newest answers a summary keeps per text question; the export holds all of them. */
@@ -22,7 +23,7 @@ const textType = (id: "short_text" | "long_text", limit: number) => {
     parseAnswer: (settings, value) => {
       if (isUnanswered(value)) return { ok: true, value: null };
       if (typeof value !== "string") return { ok: false, issue: "invalid" };
-      const text = value.trim();
+      const text = storableText(value).trim();
       if (!text) return { ok: true, value: null };
       if (text.length > settings.maxLength) return { ok: false, issue: "too_long" };
       // A short answer is one line; a long one keeps its line breaks.

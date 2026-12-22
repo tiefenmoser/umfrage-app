@@ -8,7 +8,8 @@ import {
   type FormDefinition,
   type Question,
 } from "../src/domain/definition";
-import { createEvaluation } from "../src/domain/evaluation";
+import { createEvaluation, FormSummarySchema } from "../src/domain/evaluation";
+import { storableText } from "../src/domain/text";
 import { formKind } from "../src/domain/form-kinds";
 import { QUESTION_TYPE_IDS, questionTypes } from "../src/domain/question-types";
 import { binNumbers } from "../src/domain/question-types/number";
@@ -143,16 +144,47 @@ describe("validateAnswers", () => {
     expect(result.ok && result.data.errors.many).toBe("too_few");
   });
 
-  test("refuses answers to unknown questions and non-object submissions", () => {
-    const unknown = validateAnswers(form, { name: "Ada", ghost: 1 });
-    expect(unknown.ok).toBe(false);
-    if (!unknown.ok) expect(unknown.error.code).toBe("BAD_INPUT");
+  test("drops answers to questions the form no longer has", () => {
+    const result = validateAnswers(form, { name: "Ada", ghost: 1 });
+    expect(result.ok && result.data).toEqual({ answers: { name: "Ada" }, errors: {} });
+  });
+
+  test("leaves out characters the database refuses", () => {
+    const result = validateAnswers(form, { name: "A\u0000da\ud800", notes: "\u0000" });
+    expect(result.ok && result.data).toEqual({ answers: { name: "Ada" }, errors: {} });
+    const onlyNul = validateAnswers(form, { name: "\u0000" });
+    expect(onlyNul.ok && onlyNul.data.errors).toEqual({ name: "required" });
+    // A complete pair is one character, not a broken one.
+    expect(storableText("ok 😀")).toBe("ok 😀");
+  });
+
+  test("refuses non-object submissions", () => {
     expect(validateAnswers(form, ["Ada"]).ok).toBe(false);
     expect(validateAnswers(form, null).ok).toBe(false);
   });
 });
 
+describe("texts of a definition", () => {
+  test("lose the characters the database refuses", () => {
+    const [choice, scale] = definition(
+      { ...question("pick", "single_choice", { options: [{ id: "a", label: "Al\u0000pha" }] }), title: "Pi\u0000ck", description: "\udc00Why" },
+      question("scale", "linear_scale", { min: 1, max: 5, minLabel: "ba\u0000d", maxLabel: "good\ud800" }),
+    ).questions;
+    expect(choice).toMatchObject({ title: "Pick", description: "Why", config: { options: [{ label: "Alpha" }] } });
+    expect(scale!.config).toMatchObject({ minLabel: "bad", maxLabel: "good" });
+    const nulTitle = { schemaVersion: 1, kind: "survey", questions: [{ ...question("q", "date", {}), title: "\u0000" }] };
+    expect(FormDefinitionSchema.safeParse(nulTitle).success).toBe(false);
+  });
+});
+
 describe("publishIssues", () => {
+  test("a choice cannot ask for more options than it has, but stays readable", () => {
+    const impossible = definition(question("many", "multiple_choice", { options, minSelected: 4 }));
+    expect(publishIssues(impossible, null)).toEqual(["min_exceeds_options"]);
+    expect(upcastDefinition(impossible)).toEqual(impossible);
+    expect(publishIssues(definition(question("many", "multiple_choice", { options, minSelected: 3 })), null)).toEqual([]);
+  });
+
   test("a form needs a question", () => {
     expect(publishIssues(definition(), null)).toEqual(["no_questions"]);
   });
@@ -169,7 +201,7 @@ describe("publishIssues", () => {
 
 describe("evaluation", () => {
   test("summarizes every question and the days responses arrived", () => {
-    const evaluation = createEvaluation(form);
+    const evaluation = createEvaluation(form, "UTC");
     const submissions: [Record<string, unknown>, string][] = [
       [{ name: "A", pick: "a", many: ["a", "b"], scale: 1, stars: 5, count: 10, day: "2026-01-15", notes: "first" }, "2026-12-01T08:00:00.000Z"],
       [{ name: "B", pick: "a", many: ["b"], scale: 5, stars: 4, count: 20, day: "2026-03-01" }, "2026-12-01T09:00:00.000Z"],
@@ -225,8 +257,24 @@ describe("evaluation", () => {
     expect(day.last).toBe("2026-03-01");
   });
 
+  test("the timeline counts days in the given time zone and names it", () => {
+    const evaluation = createEvaluation(form, "Europe/Berlin");
+    evaluation.add({}, "2026-07-04T22:30:00.000Z");
+    evaluation.add({}, "2026-07-04T21:30:00.000Z");
+    const summary = evaluation.finish();
+    expect(summary.timeline).toEqual([
+      { day: "2026-07-04", count: 1 },
+      { day: "2026-07-05", count: 1 },
+    ]);
+    expect(summary.timeZone).toBe("Europe/Berlin");
+  });
+
+  test("a summary stored before the time zone was recorded counts UTC days", () => {
+    expect(FormSummarySchema.parse({ responses: 0, questions: {}, timeline: [] }).timeZone).toBe("UTC");
+  });
+
   test("an empty form evaluates to zero responses", () => {
-    const summary = createEvaluation(form).finish();
+    const summary = createEvaluation(form, "UTC").finish();
     expect(summary.responses).toBe(0);
     expect(summary.timeline).toEqual([]);
   });

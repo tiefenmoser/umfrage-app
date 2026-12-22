@@ -2,7 +2,9 @@ import { err, fail, ok, type Result } from "@k2b/stdlib";
 import { z } from "zod";
 import { formKind, FormKindIdSchema } from "./form-kinds";
 import { questionType, QuestionTypeIdSchema, type AnswerIssue, type QuestionTypeId } from "./question-types";
+import { hasUnreachableMinimum } from "./question-types/choice";
 import { isUnanswered } from "./question-types/types";
+import { storableText } from "./text";
 
 export const DEFINITION_SCHEMA_VERSION = 1;
 export const MAX_QUESTIONS = 200;
@@ -15,8 +17,8 @@ const QuestionShape = z
   .object({
     id: QuestionIdSchema,
     type: QuestionTypeIdSchema,
-    title: z.string().trim().min(1).max(300),
-    description: z.string().trim().max(1000).default(""),
+    title: z.string().overwrite(storableText).trim().min(1).max(300),
+    description: z.string().overwrite(storableText).trim().max(1000).default(""),
     required: z.boolean().default(false),
     config: z.unknown(),
   })
@@ -80,12 +82,17 @@ export const definitionTooLarge = (definition: FormDefinition): boolean =>
   new TextEncoder().encode(JSON.stringify(definition)).length > MAX_DEFINITION_BYTES;
 
 /** Why a definition cannot be published, as stable codes. */
-export type PublishIssue = "no_questions" | "type_changed";
+export type PublishIssue = "no_questions" | "type_changed" | "min_exceeds_options";
 
-/** A published question keeps its type: answers already given must stay comparable. */
+/**
+ * A published question keeps its type: answers already given must stay comparable. A choice
+ * must be answerable with the options it has; the schema does not refuse it, so a draft or an
+ * older version with such a question stays readable and can be corrected.
+ */
 export const publishIssues = (next: FormDefinition, previous: FormDefinition | null): PublishIssue[] => {
   const issues: PublishIssue[] = [];
   if (next.questions.length === 0) issues.push("no_questions");
+  if (next.questions.some((question) => question.type === "multiple_choice" && hasUnreachableMinimum(question.config))) issues.push("min_exceeds_options");
   if (previous) {
     const before = new Map(previous.questions.map((question) => [question.id, question.type]));
     if (next.questions.some((question) => before.has(question.id) && before.get(question.id) !== question.type)) issues.push("type_changed");
@@ -100,13 +107,12 @@ export const ANSWERS_ERROR_CODE = "INVALID_ANSWERS";
 
 /**
  * Validates one submission against the published definition. Unanswered optional
- * questions are left out; a refused answer is reported at its question.
+ * questions are left out; a refused answer is reported at its question. Answers to questions
+ * the definition does not have are ignored: a respondent may still hold an older version, or
+ * change a response given to one.
  */
 export const validateAnswers = (definition: FormDefinition, submitted: unknown): Result<{ answers: Answers; errors: AnswerErrors }> => {
   if (typeof submitted !== "object" || submitted === null || Array.isArray(submitted)) return fail(err.badInput("Answers must be an object"));
-  const entries = Object.entries(submitted as Record<string, unknown>);
-  const known = new Map(definition.questions.map((question) => [question.id, question]));
-  if (entries.length > MAX_QUESTIONS || entries.some(([id]) => !known.has(id))) return fail(err.badInput("Answers name unknown questions"));
   const answers: Answers = {};
   const errors: AnswerErrors = {};
   for (const question of definition.questions) {

@@ -10,6 +10,7 @@ const sql: unknown = Object.assign((_strings: TemplateStringsArray) => Promise.r
 let current: PermissionContext = fakePermissions("none").permissions;
 const realCloud = await import("@k2b/cloud");
 const realServer = await import("@k2b/cloud/server");
+const createAccess = mock(async () => ({ ok: true as const, data: { id: "33333333-3333-4333-8333-333333333333" } }));
 const deleteAccess = mock(async () => ({ ok: true as const, data: undefined }));
 mock.module("@k2b/cloud", () => ({ ...realCloud, sql }));
 mock.module("@k2b/cloud/server", () => ({
@@ -18,6 +19,7 @@ mock.module("@k2b/cloud/server", () => ({
   authorizedId: (proof: { id: string }) => proof.id,
   // Transactions check with a context of their own: the same decision as the test's.
   createPermissionContext: () => current,
+  createAccess,
   deleteAccess,
 }));
 
@@ -140,11 +142,42 @@ describe("form lifecycle rules", () => {
     expectNoWrites();
   });
 
-  test("who answers is fixed once responses exist", async () => {
-    stub(formRepository, "get", async () => storedForm({ responseCount: 3 }));
+  test("who answers is fixed once the form is published, even without responses", async () => {
+    stub(formRepository, "get", async () => storedForm({ publishedVersion: 1, responseCount: 0 }));
     const result = await formsService.update({ id: FORM_ID, responseMode: "tracked", expectedUpdatedAt: expected, ctx: as("write") });
     expect(!result.ok && result.error.code).toBe("MODE_LOCKED");
     expectNoWrites();
+  });
+
+  test("who answers can change while the form is a draft", async () => {
+    stub(formRepository, "get", async () => storedForm({ status: "draft", publishedVersion: null }));
+    await formsService.update({ id: FORM_ID, responseMode: "tracked", expectedUpdatedAt: expected, ctx: as("write") });
+    expect(writes[0]).toHaveBeenCalledTimes(1);
+  });
+
+  test("a form is created only with a credential that may write, and a user to manage it", async () => {
+    const created = stub(formRepository, "create", async () => storedForm({ status: "draft", publishedVersion: null }));
+    const data = { title: "New", description: "", responseMode: "anonymous", kind: "survey" } as const;
+    const key = (scopes: string[], delegatedUser: unknown = { id: USER_ID }) =>
+      formContext(fakePermissions("admin").permissions, {
+        kind: "service_account",
+        serviceAccount: { id: "22222222-2222-4222-8222-222222222222", kind: delegatedUser ? "user_delegated" : "standalone" },
+        delegatedUser,
+        credentialId: "c",
+        scopes,
+      } as never);
+    for (const ctx of [key(["forms:read"]), key(["read"]), key(["other:admin"]), key(["forms:admin"], null)]) {
+      const refused = await formsService.create({ data, ctx, locale: "en" });
+      expect(!refused.ok && refused.error.code).toBe("FORBIDDEN");
+    }
+    expect(created).not.toHaveBeenCalled();
+
+    // The key manages the form for its user, but itself never beyond its scope.
+    const written = await formsService.create({ data, ctx: key(["forms:write"]), locale: "en" });
+    expect(written.ok && written.data.permission).toBe("write");
+    const session = await formsService.create({ data, ctx: as("none"), locale: "en" });
+    expect(session.ok && session.data.permission).toBe("admin");
+    expect((created.mock.calls[0] as unknown as [{ createdBy: string }])[0].createdBy).toBe(USER_ID);
   });
 
   test("results wait for the form to close", async () => {
@@ -203,6 +236,14 @@ describe("responding through a share link", () => {
     expectNoWrites();
   });
 
+  test("a tracked respondent can change a response that answers a removed question", async () => {
+    stub(formRepository, "get", async () => storedForm({ responseMode: "tracked" }));
+    const update = writes[9]!;
+    const result = await respondingService.updateOwn({ token: TOKEN, answers: { ...answers, removed: "old" }, respondent: { userId: USER_ID } });
+    expect(result.ok).toBe(true);
+    expect((update.mock.calls[0] as unknown as [{ answers: unknown }])[0].answers).toEqual(answers);
+  });
+
   test("a full form takes no further response", async () => {
     stub(app.settings, "get", async () => 2);
     stub(responseRepository, "count", async () => 2);
@@ -246,7 +287,7 @@ describe("export and responses", () => {
     for await (const chunk of result.data.chunks) text += chunk;
     return JSON.parse(text) as { includes: unknown; summary: { responses: number }; responses?: { respondent: unknown; answers: unknown }[] };
   };
-  const row = { id: "r1", version: 1, submittedAt: "2026-12-20T10:00:00.000Z", updatedAt: "2026-12-20T10:00:00.000Z", userId: USER_ID, answers: { name: "Ada" } };
+  const row = { id: "r1", version: 1, submittedAt: "2026-12-20T10:00:00.000Z", updatedAt: "2026-12-20T10:00:00.000Z", userId: USER_ID, answers: { name: "Ada" }, cursor: { submittedAt: "2026-12-20T10:00:00.000123Z", id: "44444444-4444-4444-8444-444444444444" } };
   let names: ReturnType<typeof stub>;
   let page: ReturnType<typeof stub>;
   beforeEach(() => {
@@ -326,6 +367,24 @@ describe("export and responses", () => {
     expect(result.ok && result.data.items).toMatchObject([{ respondent: null, answers: { name: "Ada" } }]);
     expect(names).not.toHaveBeenCalled();
     expect(audited).not.toHaveBeenCalled();
+  });
+
+  test("the next page continues at the exact position of the last row", async () => {
+    const list = (cursor?: string) => resultsService.responses({ id: FORM_ID, limit: 1, respondents: false, cursor, ctx: as("write") });
+    const first = await list();
+    if (!first.ok) throw new Error(first.error.code);
+    expect(first.data.items[0]).not.toHaveProperty("cursor");
+    await list(first.data.nextCursor!);
+    expect((page.mock.calls[1] as unknown as [{ after: unknown }])[0].after).toEqual(row.cursor);
+  });
+
+  test("a cursor with a cut-off or impossible time is refused before the database", async () => {
+    for (const submittedAt of ["2026-12-20T10:00:00.000Z", "2026-02-30T10:00:00.000000Z", "now"]) {
+      const cursor = Buffer.from(JSON.stringify({ submittedAt, id: row.cursor.id })).toString("base64url");
+      const result = await resultsService.responses({ id: FORM_ID, limit: 1, respondents: false, cursor, ctx: as("write") });
+      expect(!result.ok && result.error.code).toBe("BAD_INPUT");
+    }
+    expect(page).not.toHaveBeenCalled();
   });
 
   test("a page with names is audited, allowed or refused", async () => {

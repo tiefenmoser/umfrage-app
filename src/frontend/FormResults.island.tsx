@@ -113,7 +113,7 @@ export default function FormResults(props: Props) {
                 </Cells>
 
                 <Show when={data().summary.timeline.length > 1}>
-                  <Section title={t().responsesOverTime}>
+                  <Section title={t().responsesOverTime} meta={t().daysInTimeZone({ timeZone: data().summary.timeZone })}>
                     <Canvas label={t().responsesOverTime} height={220}>
                       <Chart.Bar style={{ height: "100%" }} data={data().summary.timeline.map((day) => ({ label: day.day, value: day.count }))} />
                     </Canvas>

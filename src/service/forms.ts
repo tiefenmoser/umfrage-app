@@ -1,12 +1,21 @@
 import { sql } from "@k2b/cloud";
-import { authorizedId, createAccess, deleteAccess, err, fail, ok, type PermissionLevel, type Result } from "@k2b/cloud/server";
+import { actorCredentialScopeCeiling, authorizedId, createAccess, deleteAccess, err, fail, ok, type PermissionLevel, type Result } from "@k2b/cloud/server";
 import { encryptSecret, logger } from "@k2b/cloud/services";
 import type { CreateForm, FormDetail, FormListQuery, FormListResponse, UpdateForm, VisibleForm } from "../contracts";
 import { formRepository, versionRepository, type StoredForm } from "../data/forms";
 import { linkRepository } from "../data/links";
 import { resultRepository } from "../data/results";
 import { definitionTooLarge, emptyDefinition, publishIssues, upcastDefinition, type FormDefinition } from "../domain/definition";
-import { lowerPermission, requestCollectionScope, transactionPermissions, type FormContext, type SqlExecutor } from "./context";
+import {
+  actorUserId,
+  atLeast,
+  FORMS_SCOPE_APP,
+  lowerPermission,
+  requestCollectionScope,
+  transactionPermissions,
+  type FormContext,
+  type SqlExecutor,
+} from "./context";
 import { formErrors, Rollback } from "./errors";
 import { formRule, type FormProof } from "./rules";
 import { hashShareToken, newShareToken } from "./tokens";
@@ -74,7 +83,11 @@ const writeAndRead = async <L extends Level>(
   }
 };
 
-export const create = async (input: { data: CreateForm; userId: string; locale: string }): Promise<Result<VisibleForm>> => {
+/** A new form has no grants to check yet: it needs a user who will manage it, and a credential that may write. */
+export const create = async (input: { data: CreateForm; ctx: FormContext; locale: string }): Promise<Result<VisibleForm>> => {
+  const userId = actorUserId(input.ctx);
+  const ceiling = actorCredentialScopeCeiling(input.ctx.authority, FORMS_SCOPE_APP);
+  if (!userId || !atLeast(ceiling, "write")) return fail(err.forbidden("Access denied"));
   try {
     const form = await sql.begin(async (tx) => {
       const created = await formRepository.create(
@@ -85,16 +98,16 @@ export const create = async (input: { data: CreateForm; userId: string; locale: 
           kind: input.data.kind,
           draft: emptyDefinition(input.data.kind),
           locale: input.locale,
-          createdBy: input.userId,
+          createdBy: userId,
         },
         tx,
       );
-      const access = await createAccess({ principal: { type: "user", userId: input.userId }, permission: "admin" }, tx);
+      const access = await createAccess({ principal: { type: "user", userId }, permission: "admin" }, tx);
       if (!access.ok) throw new Error(access.error.message);
       await tx`INSERT INTO forms.form_access (form_id, access_id) VALUES (${created.id}::uuid, ${access.data.id}::uuid)`;
       return created;
     });
-    return ok({ ...form, permission: "admin" });
+    return ok({ ...form, permission: lowerPermission("admin", ceiling) as Visible });
   } catch (error) {
     log.error("Could not create form", { error: message(error) });
     return fail(err.internal("Form could not be created"));
@@ -146,7 +159,8 @@ export const update = (input: UpdateForm & { id: string; ctx: FormContext }): Pr
   writeAndRead(
     { id: input.id, expectedUpdatedAt: input.expectedUpdatedAt, ctx: input.ctx, minimum: "write" },
     async (before, target, tx) => {
-      if (input.responseMode !== undefined && input.responseMode !== before.responseMode && before.responseCount > 0) {
+      // Whoever opened the published form was told how it answers, so that stays true until they send.
+      if (input.responseMode !== undefined && input.responseMode !== before.responseMode && before.publishedVersion !== null) {
         throw new Rollback(formErrors.modeLocked());
       }
       if (input.dueAt !== undefined) {

@@ -46,6 +46,7 @@ const { versionRepository, formRepository } = await import("../src/data/forms");
 const { responseRepository } = await import("../src/data/responses");
 const { resultRepository } = await import("../src/data/results");
 const { app } = await import("../src/config");
+const { coreSettings } = await import("@k2b/cloud/services");
 const { processResults, onResultsError, submitPending, runLifecycle, startLifecycle, RESULTS_DELIVERY, SUBMIT_BATCH } = await import(
   "../src/service/lifecycle"
 );
@@ -90,6 +91,8 @@ beforeEach(() => {
   stub(formRepository, "lock", async () => true);
   stub(formRepository, "get", async () => storedForm({ status: "closed", closedAt: COMPUTED_AT }));
   stub(formRepository, "lockExpired", async () => []);
+  stub(formRepository, "userPermission", async () => "read");
+  stub(coreSettings, "get", async () => "Europe/Berlin");
   stub(versionRepository, "latest", async () => ({ version: 1, definition: publishedDefinition }));
   stub(responseRepository, "page", async () => []);
   stub(resultRepository, "get", async () => null);
@@ -171,6 +174,39 @@ describe("results job", () => {
     await processResults(contextFor({ formId: FORM_ID }));
     expect(send).not.toHaveBeenCalled();
     expect(marked).toHaveBeenCalledTimes(2);
+  });
+
+  test("a creator who may no longer read the form is not told about it", async () => {
+    stub(resultRepository, "save", async () => freshResult);
+    const marked = stub(resultRepository, "markNotified", async () => undefined);
+    const permission = stub(formRepository, "userPermission", async () => "none");
+    await processResults(contextFor({ formId: FORM_ID }));
+    expect(permission).toHaveBeenCalledWith(FORM_ID, USER_ID);
+    expect(send).not.toHaveBeenCalled();
+    expect(marked).toHaveBeenCalledWith(FORM_ID, COMPUTED_AT);
+  });
+
+  test("a failed access check sends nothing and leaves the run to be retried", async () => {
+    stub(resultRepository, "save", async () => freshResult);
+    const marked = stub(resultRepository, "markNotified", async () => undefined);
+    stub(formRepository, "userPermission", async () => {
+      throw new Error("database unavailable");
+    });
+    await expect(processResults(contextFor({ formId: FORM_ID }))).rejects.toThrow("database unavailable");
+    expect(send).not.toHaveBeenCalled();
+    expect(marked).not.toHaveBeenCalled();
+  });
+
+  test("days are counted in Cloud's time zone, or in UTC while it cannot be read", async () => {
+    const save = stub(resultRepository, "save", async () => freshResult);
+    stub(resultRepository, "markNotified", async () => undefined);
+    await processResults(contextFor({ formId: FORM_ID }));
+    stub(coreSettings, "get", async () => {
+      throw new Error("settings unavailable");
+    });
+    await processResults(contextFor({ formId: FORM_ID }));
+    const zones = save.mock.calls.map((call) => (call as unknown as [{ summary: { timeZone: string } }])[0].summary.timeZone);
+    expect(zones).toEqual(["Europe/Berlin", "UTC"]);
   });
 
   test("a form reopened or deleted before the run is left alone", async () => {

@@ -111,7 +111,11 @@ const results: Results = {
   final: true,
   summary: {
     responses: 2,
-    timeline: [{ day: "2026-12-02", count: 2 }],
+    timeZone: "Europe/Berlin",
+    timeline: [
+      { day: "2026-12-02", count: 1 },
+      { day: "2026-12-03", count: 1 },
+    ],
     questions: {
       name: { kind: "text", answered: 2, latest: ["Ada", "Grace"] },
       pick: {
@@ -134,6 +138,27 @@ const done = render("en", FormResults, {
 });
 assert.match(done, /Favourite colour/);
 assert.match(done, /Grace/);
+assert.match(done, /Days in time zone Europe\/Berlin/);
+
+// The words at the ends of a linear scale reach respondents and readers of the results; a rating has none.
+const scaled = {
+  ...definition,
+  questions: [
+    { id: "scale", type: "linear_scale" as const, title: "Mood", description: "", required: false, config: { min: 1, max: 5, minLabel: "very poor", maxLabel: "very good" } },
+    { id: "stars", type: "rating" as const, title: "Stars", description: "", required: false, config: { max: 5 } },
+  ],
+};
+const scaleFill = render("en", FormFill, { token: "A".repeat(43), form: { ...publicForm, definition: scaled }, loginUrl: "/auth/login", timeZone: "Europe/Berlin" });
+assert.match(scaleFill, /1 – very poor/);
+assert.match(scaleFill, /5 – very good/);
+const steps = { kind: "scale" as const, answered: 1, min: 1, max: 5, counts: [0, 0, 0, 0, 1], mean: 5, median: 5 };
+const scaleDone = render("en", FormResults, {
+  form: { ...detail, status: "closed", closedAt: "2027-01-01T12:00:00.000Z" },
+  results: { ...results, definition: scaled, summary: { ...results.summary, questions: { scale: steps, stars: steps } } },
+  failed: false,
+  timeZone: "Europe/Berlin",
+});
+assert.equal(scaleDone.match(/1 – very poor · 5 – very good/g)?.length, 1);
 // The JSON is behind the export dialog: the page offers the way there, not the file.
 assert.match(done, /Export…/);
 assert.doesNotMatch(done, /\/export\?/);
